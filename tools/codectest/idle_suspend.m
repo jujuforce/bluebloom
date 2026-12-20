@@ -4,8 +4,14 @@
 // bazel test //tools/codectest:idle_suspend (or bazel run). Exit code is 0 when everything passes.
 
 #import <Foundation/Foundation.h>
+#import <mach/mach_time.h>
+#import <objc/runtime.h>
+#include <stdatomic.h>
 
+#import "A2DPProtocol.h"
 #import "A2DPSource.h"
+#import "BBLog.h"
+#import "SystemAudio.h"
 
 static int gFailures;
 
@@ -58,11 +64,202 @@ static void TestResume(void) {
     }
 }
 
+@interface SystemAudioSource (IdleTest)
+- (void)receiveChunk:(const float *)samples frames:(UInt32)frames rate:(double)rate;
+@end
+
+@interface A2DPSource (IdleTest)
+- (void)idleTick;
+@end
+
+@interface OfflineSession : A2DPSource
+@property (nonatomic) SystemAudioSource *capture;
+@property (nonatomic) int starts;
+@end
+
+@implementation OfflineSession
+- (void)write:(NSData *)packet {
+    const uint8_t *bytes = packet.bytes;
+    if (!NSThread.isMainThread || packet.length != 3 || bytes[1] != kSigStart) {
+        Check(NO, @"expected only a START on the main queue");
+        return;
+    }
+    self.starts++;
+    [self setValue:nil forKey:@"pendingReply"];
+}
+@end
+
+static void SetSuspendedFor(OfflineSession *session, double seconds) {
+    [session setValue:@(mach_absolute_time() - BBSecondsToTicks(seconds)) forKey:@"suspendedTicks"];
+}
+
+static void *CaptureField(SystemAudioSource *capture, const char *name) {
+    Ivar field = class_getInstanceVariable(SystemAudioSource.class, name);
+    if (!field) exit(2);
+    return (uint8_t *)(__bridge void *)capture + ivar_getOffset(field);
+}
+
+static void AgeSound(SystemAudioSource *capture) {
+    atomic_store((_Atomic uint64_t *)CaptureField(capture, "_lastSoundTicks"), mach_absolute_time() - BBSecondsToTicks(2));
+}
+
+static OfflineSession *SuspendedSession(BOOL remote, double seconds) {
+    OfflineSession *session = [OfflineSession new];
+    SystemAudioSource *capture = [SystemAudioSource new];
+    AudioStreamBasicDescription format = { .mSampleRate = 48000 };
+    [capture setValue:[NSValue valueWithBytes:&format objCType:@encode(AudioStreamBasicDescription)] forKey:@"format"];
+    [capture setValue:@YES forKey:@"pollMode"];
+    [capture setValue:@96000 forKey:@"capacity"];
+    *(float **)CaptureField(capture, "_ring") = calloc(96000 * 2, sizeof(float));
+    AgeSound(capture);
+    session.capture = capture;
+    session.useVirtualDevice = YES;
+    [session setValue:capture forKey:@"systemAudio"];
+    const NSInteger mediaReady = 7;
+    [session setValue:@(mediaReady) forKey:@"state"];
+    [session setValue:@YES forKey:remote ? @"remoteSuspended" : @"idleSuspended"];
+    SetSuspendedFor(session, seconds);
+    return session;
+}
+
+static void Fetch(OfflineSession *session, BOOL sound) {
+    float samples[4800 * 2] = {0};
+    if (sound) samples[4800 * 2 - 1] = 0.25f;
+    [session.capture receiveChunk:samples frames:4800 rate:48000];
+}
+
+static void DrainMainQueue(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ CFRunLoopStop(CFRunLoopGetMain()); });
+    if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 2, false) != kCFRunLoopRunStopped) exit(2);
+}
+
+static void TestTimerPhases(void) {
+    const int suspendedMs[] = {20578, 5391, 5594, 6189, 2783};
+    const int phases[] = {1, 50, 100, 150, 199};
+    for (size_t i = 0; i < sizeof suspendedMs / sizeof suspendedMs[0]; i++) {
+        int wait = 0;
+        int starts = 0;
+        for (size_t j = 0; j < sizeof phases / sizeof phases[0]; j++) {
+            OfflineSession *session = SuspendedSession(NO, (suspendedMs[i] - 200) / 1000.0);
+            [session idleTick];
+            SetSuspendedFor(session, (suspendedMs[i] - 200 + phases[j]) / 1000.0);
+            Fetch(session, YES);
+            DrainMainQueue();
+            if (!session.starts) wait += 200 - phases[j];
+            SetSuspendedFor(session, suspendedMs[i] / 1000.0);
+            [session idleTick];
+            starts += session.starts;
+        }
+        Check(starts == 5 && wait == 0, @"simulation, %d ms suspended to timer: %d STARTs, %d ms total timer wait across five phases",
+              suspendedMs[i], starts, wait);
+    }
+}
+
+static void TestNotifications(void) {
+    OfflineSession *session = SuspendedSession(NO, 3);
+    SystemAudioSource *capture = session.capture;
+    __block int events = 0;
+    capture.suspendedSoundHandler = ^{ events++; };
+    Fetch(session, YES);
+    DrainMainQueue();
+    Check(events == 0, @"streaming fetches skip sound notifications");
+    capture.lowPower = YES;
+    Fetch(session, NO);
+    DrainMainQueue();
+    Check(events == 0, @"a silent fetch after recent sound sends no notification");
+    float frame[] = {0.25f, 0};
+    [capture receiveChunk:frame frames:1 rate:48000];
+    DrainMainQueue();
+    Check(events == 1, @"one audible frame sends one notification");
+    events = 0;
+    for (int i = 0; i < 32; i++) Fetch(session, YES);
+    DrainMainQueue();
+    Check(events == 1, @"32 audible fetches of 4800 frames coalesce into one notification");
+    events = 0;
+    Fetch(session, YES);
+    DrainMainQueue();
+    Check(events == 1, @"sound still signals with a full ring");
+    events = 0;
+    Fetch(session, YES);
+    capture.lowPower = NO;
+    DrainMainQueue();
+    Check(events == 0, @"leaving low power cancels outstanding notifications");
+}
+
+static void TestSoundEvents(void) {
+    OfflineSession *session = SuspendedSession(NO, 3);
+    [session idleTick];
+    Fetch(session, YES);
+    [session idleTick];
+    DrainMainQueue();
+    Check(session.starts == 1, @"a timer racing queued sound sends just one START");
+
+    session = SuspendedSession(NO, 0.1);
+    [session idleTick];
+    Fetch(session, YES);
+    DrainMainQueue();
+    Check(!session.starts, @"sound within the one-second guard waits");
+    SetSuspendedFor(session, 1.2);
+    [session idleTick];
+    Check(session.starts == 1, @"the timer still resumes recent sound after the guard");
+
+    session = SuspendedSession(YES, 3);
+    Fetch(session, YES);
+    [session idleTick];
+    Fetch(session, YES);
+    DrainMainQueue();
+    Check(!session.starts, @"continuous sound respects a remote suspension");
+    AgeSound(session.capture);
+    [session idleTick];
+    Fetch(session, YES);
+    Check(!session.starts, @"the fetch does not send START inline");
+    DrainMainQueue();
+    Check(session.starts == 1, @"new sound after observed silence resumes a remote suspension");
+}
+
+static void TestStaleEvents(void) {
+    OfflineSession *session;
+    for (NSString *flag in @[@"stopping", @"commandInFlight", @"pendingReconfigure", @"pendingStallRecovery", @"testFinished"]) {
+        session = SuspendedSession(NO, 3);
+        [session idleTick];
+        Fetch(session, YES);
+        [session setValue:@YES forKey:flag];
+        DrainMainQueue();
+        Check(!session.starts, @"queued sound respects %@", flag);
+    }
+
+    session = SuspendedSession(NO, 3);
+    [session idleTick];
+    Fetch(session, YES);
+    [session.capture stop];
+    DrainMainQueue();
+    Check(!session.starts, @"stopping capture cancels queued sound");
+
+    session = SuspendedSession(NO, 3);
+    [session idleTick];
+    Fetch(session, YES);
+    AgeSound(session.capture);
+    DrainMainQueue();
+    Check(!session.starts, @"stale sound no longer qualifies at delivery");
+
+    session = SuspendedSession(NO, 3);
+    [session idleTick];
+    Fetch(session, YES);
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"BBExpTestSuspendAfterSeconds": @1}];
+    DrainMainQueue();
+    Check(!session.starts, @"queued sound cannot preempt the test schedule");
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"BBExpTestSuspendAfterSeconds": @0}];
+}
+
 int main(void) {
     @autoreleasepool {
         TestSuspendAfterChoice();
         TestNever();
         TestResume();
+        TestTimerPhases();
+        TestNotifications();
+        TestSoundEvents();
+        TestStaleEvents();
         printf("%s: %d failure%s\n", gFailures ? "FAILED" : "ALL PASSED", gFailures, gFailures == 1 ? "" : "s");
     }
     return gFailures ? 1 : 0;

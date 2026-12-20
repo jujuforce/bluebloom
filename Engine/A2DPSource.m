@@ -2376,6 +2376,19 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
 
 #pragma mark Idle suspend, sample rate and option changes
 
+- (BOOL)resumable {
+    return _state == SourceStateMediaReady && (_idleSuspended || (_remoteSuspended && _remoteSuspendSawSilence));
+}
+
+- (void)soundWhileSuspended {
+    if (_commandInFlight || _stopping || _pendingStallRecovery || _pendingReconfigure || ![self resumable]) return;
+    if (_testFinished || [BBExperiments shared].testSuspendAfterSeconds > 0) return;
+    double suspended = BBTicksToSeconds(mach_absolute_time() - _suspendedTicks);
+    if (A2DPIdleStepFor(NO, YES, _systemAudio.secondsSinceSound, suspended, _idleSuspendSeconds) == A2DPIdleStepResume) {
+        [self resumeStreamFromSuspend];
+    }
+}
+
 - (void)idleTick {
     if (_commandInFlight || _stopping) return;
     if (_pendingStallRecovery) {
@@ -2433,7 +2446,7 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
     if (_state == SourceStateMediaReady && _remoteSuspended && quiet > 1.0) _remoteSuspendSawSilence = YES;
     if (!testMode && !_testFinished) {
         BOOL streaming = _state == SourceStateStreaming;
-        BOOL resumable = _state == SourceStateMediaReady && (_idleSuspended || (_remoteSuspended && _remoteSuspendSawSilence));
+        BOOL resumable = [self resumable];
         switch (A2DPIdleStepFor(streaming, resumable, quiet, BBTicksToSeconds(now - _suspendedTicks), _idleSuspendSeconds)) {
             case A2DPIdleStepSuspend:
                 [self suspendStreamWithReason:[NSString stringWithFormat:@"Silent for %g s", _idleSuspendSeconds]];
@@ -2442,6 +2455,10 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
                 [self resumeStreamFromSuspend];
                 break;
             case A2DPIdleStepNone:
+                if (resumable && _systemAudio.signalsData && !_systemAudio.suspendedSoundHandler) {
+                    __weak typeof(self) weakSelf = self;
+                    _systemAudio.suspendedSoundHandler = ^{ [weakSelf soundWhileSuspended]; };
+                }
                 break;
         }
     }
@@ -2466,6 +2483,7 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
 - (void)resumeStreamFromSuspend {
     if (_commandInFlight) return;
     _commandInFlight = YES;
+    _systemAudio.suspendedSoundHandler = nil;
     double suspended = BBTicksToSeconds(mach_absolute_time() - _suspendedTicks);
     BBLog(@"Sound detected, resuming the stream after %.0f s suspended (experiments: %@)", suspended, [BBExperiments shared].summary);
     uint8_t request = (uint8_t)(_chosen.seid << 2);

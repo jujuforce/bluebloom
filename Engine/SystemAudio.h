@@ -44,8 +44,8 @@ NS_ASSUME_NONNULL_BEGIN
 // Virtual device mode: called on the fetch thread after every fetch that brought new frames (after they are readable); nil to stop.
 // Keep it short: it runs between two fetches
 @property (atomic, copy, nullable) void (^dataHandler)(void);
-// While the stream is suspended (silence), fetch from the virtual device every 100 ms instead of every 20 ms: only the onset of
-// sound has to be noticed then, and the idle check that resumes the stream runs every 200 ms anyway
+@property (atomic, copy, nullable) void (^suspendedSoundHandler)(void);
+// While the stream is suspended (silence), fetch from the virtual device every 100 ms instead of every 20 ms
 @property (nonatomic) BOOL lowPower;
 
 @end

@@ -78,7 +78,8 @@ static NSString *StatusText(OSStatus status) {
     dispatch_source_t _pollTimer;
     int64_t _cursor;
     uint64_t _generation;
-    BOOL _lowPower;
+    _Atomic BOOL _lowPower;
+    _Atomic BOOL _soundPending;
     // The rate of the chunks the driver hands out (the device's rate at that moment) and the converter in use while it differs
     // from _format.mSampleRate; both belong to the fetch thread
     double _chunkRate;
@@ -448,6 +449,7 @@ static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
 - (void)setLowPower:(BOOL)lowPower {
     if (_lowPower == lowPower) return;
     _lowPower = lowPower;
+    if (!lowPower) self.suspendedSoundHandler = nil;
     [self applyPollInterval];
 }
 
@@ -486,6 +488,8 @@ static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
 - (void)receiveChunk:(const float *)samples frames:(UInt32)frames rate:(double)chunkRate {
     if (chunkRate != _chunkRate) [self chunkRateChanged:chunkRate];
     if (frames == 0) return;
+    BOOL suspended = atomic_load_explicit(&_lowPower, memory_order_relaxed);
+    uint64_t previousSound = suspended ? atomic_load_explicit(&_lastSoundTicks, memory_order_relaxed) : 0;
     size_t chunkLimit = (size_t)(kPCMSourceMaxChunkSeconds * _format.mSampleRate);
     if (_chunkRate == _format.mSampleRate) {
         atomic_store_explicit(&_chunkFrames, ChunkWindowAdd(&_chunkWindow, frames, chunkLimit), memory_order_relaxed);
@@ -500,6 +504,17 @@ static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
         }];
     }
     // Without a converter the sound would play at the wrong pitch: nothing is appended then, and the stream carries silence
+
+    if (suspended && atomic_load_explicit(&_lastSoundTicks, memory_order_relaxed) != previousSound) [self notifySuspendedSound];
+}
+
+- (void)notifySuspendedSound {
+    dispatch_block_t handler = self.suspendedSoundHandler;
+    if (!handler || atomic_exchange(&_soundPending, YES)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.suspendedSoundHandler == handler) handler();
+        atomic_store(&self->_soundPending, NO);
+    });
 }
 
 // The device's rate differs from the rate this source hands out, or matches it again (fetch thread). A converter is not reused
@@ -551,6 +566,7 @@ static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
         _running = NO;
     }
     _lowPower = NO;
+    self.suspendedSoundHandler = nil;
     if (_running) {
         AudioDeviceStop(_aggregateID, _procID);
         _running = NO;
