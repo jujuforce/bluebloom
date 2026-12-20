@@ -150,3 +150,19 @@ cc_test(
     size = "small",
     deps = [":aptx_adaptive_stream_lib"],
 )
+
+# Idle suspend decision: with each "Pause Bluetooth when silent" choice the stream suspends only after the chosen silence
+# (4 s by default, 30 s, 5 min), never with Never, and resumes on sound the same way.
+# bazel test //tools/codectest:idle_suspend or bazel run. Exit code is 0 when everything passes
+objc_library(
+    name = "idle_suspend_lib",
+    testonly = True,
+    srcs = ["idle_suspend.m"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "idle_suspend",
+    size = "small",
+    deps = [":idle_suspend_lib"],
+)

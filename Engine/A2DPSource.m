@@ -109,9 +109,9 @@ static const double kConfigureAfterLinkSeconds = 1.8;
 // came before the media channel opened; after the media channel opened, both macOS's and our requests got 454 for the whole
 // connection (retrying every 10 s, for minutes). Keep grabbing the AVRCP channel while waiting to configure
 static const double kAvrcpSetupWindow = kConfigureAfterLinkSeconds;
-// SUSPEND after the capture source has been silent this long, freeing the air interface; START again when there is sound
-// (the headphones buffer about 220ms; the first bit is covered by the capture ring buffer)
-static const double kIdleSuspendSeconds = 4;
+// SUSPEND after the capture source has been silent this long by default (A2DPSource.idleSuspendSeconds), freeing the air
+// interface; START again when there is sound (the headphones buffer about 220ms; the first bit is covered by the capture ring buffer)
+const double A2DPDefaultIdleSuspendSeconds = 4;
 NSString *const VirtualDeviceUID = @kBBDeviceUID;
 // Maximum number of close-and-reopen attempts after the media channel is refused
 static const NSUInteger kMediaRetries = 2;
@@ -352,8 +352,14 @@ typedef void (^ReplyBlock)(uint8_t messageType, const uint8_t *payload, size_t l
         _options = [CodecOptions new];
         _useGetAllCapabilities = YES;
         _batteryPercent = -1;
+        _idleSuspendSeconds = A2DPDefaultIdleSuspendSeconds;
     }
     return self;
+}
+
+A2DPIdleStep A2DPIdleStepFor(BOOL streaming, BOOL resumable, double quietSeconds, double suspendedSeconds, double idleSuspendSeconds) {
+    if (streaming) return idleSuspendSeconds > 0 && quietSeconds > idleSuspendSeconds ? A2DPIdleStepSuspend : A2DPIdleStepNone;
+    return resumable && quietSeconds < 0.5 && suspendedSeconds > 1 ? A2DPIdleStepResume : A2DPIdleStepNone;
 }
 
 NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
@@ -2425,11 +2431,17 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
     _systemAudio.lowPower = suspended;
     if (_state == SourceStateMediaReady && _remoteSuspended && quiet > 1.0) _remoteSuspendSawSilence = YES;
     if (!testMode && !_testFinished) {
-        if (_state == SourceStateStreaming && quiet > kIdleSuspendSeconds) {
-            [self suspendStreamWithReason:[NSString stringWithFormat:@"Silent for %.0f s", kIdleSuspendSeconds]];
-        } else if (_state == SourceStateMediaReady && (_idleSuspended || (_remoteSuspended && _remoteSuspendSawSilence)) &&
-                   quiet < 0.5 && BBTicksToSeconds(now - _suspendedTicks) > 1) {
-            [self resumeStreamFromSuspend];
+        BOOL streaming = _state == SourceStateStreaming;
+        BOOL resumable = _state == SourceStateMediaReady && (_idleSuspended || (_remoteSuspended && _remoteSuspendSawSilence));
+        switch (A2DPIdleStepFor(streaming, resumable, quiet, BBTicksToSeconds(now - _suspendedTicks), _idleSuspendSeconds)) {
+            case A2DPIdleStepSuspend:
+                [self suspendStreamWithReason:[NSString stringWithFormat:@"Silent for %.0f s", _idleSuspendSeconds]];
+                break;
+            case A2DPIdleStepResume:
+                [self resumeStreamFromSuspend];
+                break;
+            case A2DPIdleStepNone:
+                break;
         }
     }
 }
@@ -2473,6 +2485,13 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
     // failures, to avoid repeated retries interrupting playback)
     if (newPreference) [_failedCodecs removeObjectForKey:_options.preferredCodec];
     [self reconsiderConfiguration:@"Codec options changed"];
+}
+
+- (void)setIdleSuspendSeconds:(double)seconds {
+    if (seconds == _idleSuspendSeconds) return;
+    _idleSuspendSeconds = seconds;
+    if (seconds > 0) BBLog(@"Suspending the stream after %.0f s of silence", seconds);
+    else BBLog(@"Not suspending the stream for silence");
 }
 
 - (void)setDesiredSampleRate:(double)rate {

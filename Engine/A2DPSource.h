@@ -75,6 +75,19 @@ extern NSString *const VirtualDeviceUID;
 // Read from macOS's SDP cache, so it also works while the headphones are not connected (if they were connected before).
 NSString *A2DPDeviceIdentity(IOBluetoothDevice *device);
 
+extern const double A2DPDefaultIdleSuspendSeconds;
+
+typedef NS_ENUM(NSInteger, A2DPIdleStep) {
+    A2DPIdleStepNone,
+    A2DPIdleStepSuspend,
+    A2DPIdleStepResume,
+};
+
+// What the idle check does next. streaming: media is flowing. resumable: suspended by us for silence, or by the headphones
+// with silence seen since. quietSeconds: since the last sound. suspendedSeconds: since the SUSPEND. idleSuspendSeconds: see
+// A2DPSource.idleSuspendSeconds
+A2DPIdleStep A2DPIdleStepFor(BOOL streaming, BOOL resumable, double quietSeconds, double suspendedSeconds, double idleSuspendSeconds);
+
 @interface A2DPSource : NSObject
 - (instancetype)initWithDevice:(IOBluetoothDevice *)device mode:(SourceMode)mode rate:(double)rate file:(nullable NSString *)file
                        seconds:(double)seconds systemAudio:(BOOL)systemAudio;
@@ -110,6 +123,10 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device);
 // Desired sample rate (the source track's sample rate or a value fixed by the user); 0 means use the capture source's current sample rate.
 // In virtual device mode the session sets the virtual device's nominal sample rate to the closest value supported by the chosen codec
 @property (nonatomic) double desiredSampleRate;
+// Seconds the capture source may stay silent before the stream is suspended (SUSPEND), freeing the air interface and saving
+// headphone battery; 0 never suspends for silence. Defaults to A2DPDefaultIdleSuspendSeconds and applies at the next idle check
+// (every 200 ms), also while streaming. A SUSPEND sent by the headphones is handled the same whatever the value
+@property (nonatomic) double idleSuspendSeconds;
 
 // Codecs declared by all headphone endpoints (available only after capabilities are queried)
 @property (nonatomic, readonly, nullable) NSArray<RemoteCodec *> *remoteCodecs;

@@ -124,6 +124,8 @@ static void PrintUsage(void) {
            "  bluebloom play <address|name> --device        Stream the audio the virtual device receives (virtual device driver must be installed first); Ctrl-C to stop\n"
            "  bluebloom serve <address|name> [--system]     Resident: connect once, then take the headphones whenever they connect to this Mac by themselves; idle suspend; takes audio from the virtual device by default\n"
            "  bluebloom codectest [--mtu bytes]             Without headphones: encode a 5 s test tone with each codec at each sample rate; report packet size, bitrate, encode time\n"
+           "Stream options (play --system, play --device, serve):\n"
+           "  --idle-suspend seconds                          Suspend the stream after this much silence (default 4, 0 = never)\n"
            "Codec options:\n"
            "  --codec codec-ID                                Prefer this codec (falls back by default priority if the headphones do not support it or it is unavailable)\n"
            "  --preset codec=abr|kbps                         Bitrate tier for a codec: abr for adaptive, or pick by 48k bitrate (kbps),\n"
@@ -483,10 +485,12 @@ int main(int argc, const char *argv[]) {
         }
         CodecOptions *options = OptionsFromArguments(arguments);
         ApplyExperimentArguments(arguments);
+        NSString *idleSuspend = OptionValue(arguments, @"--idle-suspend");
         if (serve) {
             // Resident: connect once, then take the headphones whenever they connect by themselves (StreamController never retries on its own); takes audio from the virtual device by default, --system captures system-wide audio instead
             StreamController *controller = [[StreamController alloc] initWithDevice:device virtualDevice:![arguments containsObject:@"--system"]];
             controller.optionsProvider = ^CodecOptions *{ return options; };
+            if (idleSuspend) controller.idleSuspendSeconds = idleSuspend.doubleValue;
             if ([arguments containsObject:@"--system"]) SyncVolume(controller);
             signal(SIGINT, SIG_IGN);
             dispatch_source_t interrupt = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
@@ -506,6 +510,7 @@ int main(int argc, const char *argv[]) {
                                                    systemAudio:[arguments containsObject:@"--system"]];
         source.useVirtualDevice = [arguments containsObject:@"--device"];
         source.options = options;
+        if (idleSuspend) source.idleSuspendSeconds = idleSuspend.doubleValue;
         if ([arguments containsObject:@"--system"]) SyncVolume(source);
         signal(SIGINT, SIG_IGN);
         dispatch_source_t interrupt = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());

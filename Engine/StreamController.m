@@ -25,6 +25,7 @@
         _device = device;
         _virtualDevice = virtualDevice;
         _status = LinkStatusStopped;
+        _idleSuspendSeconds = A2DPDefaultIdleSuspendSeconds;
         _stopCompletions = [NSMutableArray array];
         (void)[BBExperiments shared];  // Watches the defaults, and posts the notification, only once it exists
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(experimentsDidChange:)
@@ -108,6 +109,7 @@
     _launchTicks = mach_absolute_time();
     if (_optionsProvider) session.options = _optionsProvider();
     session.desiredSampleRate = _desiredSampleRate;
+    session.idleSuspendSeconds = _idleSuspendSeconds;
     __weak typeof(self) weakSelf = self;
     NSUInteger generation = ++_generation;
     session.statusHandler = ^(LinkStatus status, double rate, int battery) {
@@ -212,6 +214,11 @@
 - (void)setDesiredSampleRate:(double)rate {
     _desiredSampleRate = rate;
     _session.desiredSampleRate = rate;
+}
+
+- (void)setIdleSuspendSeconds:(double)seconds {
+    _idleSuspendSeconds = seconds;
+    _session.idleSuspendSeconds = seconds;
 }
 
 - (CodecConfiguration *)configuration {
