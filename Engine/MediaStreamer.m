@@ -227,6 +227,13 @@ static void *MediaThreadMain(void *context) {
     double _paceBudgetFrames;
     uint64_t _lastPaceTicks;
     BOOL _paceLimited;              // the last pump stopped only because the pacing budget ran out while sound waited
+    // Media thread scheduling, _lock: whether it joined its audio work interval, and per stats window the work cycles that
+    // could not start and the longest it woke after the time it asked for (the deadline it slept to, or the data handler's
+    // signal, whichever came first)
+    BOOL _workIntervalJoined;
+    uint64_t _cycleStartFailures;
+    uint64_t _maxWakeLateTicks;
+    uint64_t _dataArrivedTicks;     // _lock: when the data handler first signalled since the media thread last woke
 }
 
 - (instancetype)initWithSocket:(L2CAPSocket *)socket rate:(double)rate source:(id<PCMSource>)source
@@ -521,27 +528,43 @@ static void *MediaThreadMain(void *context) {
     tMediaThreadOwner = (__bridge const void *)self;
     pthread_setname_np(kMediaThreadName);
     kern_return_t realtime = RequestRealtimeScheduling();
-    if (realtime != KERN_SUCCESS) {
-        BBLog(@"%@ media thread: real-time scheduling refused (kern_return %d), staying at user-interactive QoS", _label, realtime);
-    }
     // Also an audio work interval of its own (AudioWorkInterval.h, case 3: a realtime thread on its own cadence), so the
-    // scheduler treats it as realtime audio work. Each pump is one work cycle, due by the next tick of the 2 ms grid
-    // (kPumpIntervalSeconds): the period the time-constraint policy declares, and the soonest the next pump can be due
+    // scheduler treats it as realtime audio work. Each pump is one work cycle that begins when the thread asked to wake and
+    // is due one tick of the 2 ms grid (kPumpIntervalSeconds) later: the period the time-constraint policy declares. A wakeup
+    // that came late then shows the scheduler a late cycle
     os_workgroup_join_token_s joinToken;
     os_workgroup_interval_t workInterval = AudioWorkIntervalCreate(kMediaThreadName, OS_CLOCK_MACH_ABSOLUTE_TIME, NULL);
-    int joinError = workInterval ? os_workgroup_join(workInterval, &joinToken) : -1;
-    if (joinError != 0) {
-        BBLog(@"%@ media thread: could not join an audio work interval (%@, error %d), running without one", _label,
-              workInterval ? @"join refused" : @"not created", joinError);
-        workInterval = nil;
+    BOOL created = workInterval != nil;
+    int joinError = created ? os_workgroup_join(workInterval, &joinToken) : -1;
+    if (joinError != 0) workInterval = nil;
+    if (realtime != KERN_SUCCESS || joinError != 0) {
+        // Logged off the media thread, which is already in the time-constraint band
+        NSString *label = _label;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            if (realtime != KERN_SUCCESS) {
+                BBLog(@"%@ media thread: real-time scheduling refused (kern_return %d), staying at user-interactive QoS", label, realtime);
+            }
+            if (joinError != 0) {
+                BBLog(@"%@ media thread: could not join an audio work interval (%@, error %d), running without one", label,
+                      created ? @"join refused" : @"not created", joinError);
+            }
+        });
     }
     uint64_t period = BBSecondsToTicks(kPumpIntervalSeconds);
     uint64_t minimumWait = BBSecondsToTicks(kMinimumWaitSeconds);
     uint64_t deadline = mach_absolute_time();
+    uint64_t wakeAt = deadline;  // when the thread asked to wake for the coming pump
     pthread_mutex_lock(&_lock);
+    _workIntervalJoined = workInterval != nil;
     while (_running) {
-        uint64_t cycleStart = mach_absolute_time();
-        BOOL inCycle = workInterval && os_workgroup_interval_start(workInterval, cycleStart, cycleStart + period, NULL) == 0;
+        uint64_t woke = mach_absolute_time();
+        if (woke > wakeAt) _maxWakeLateTicks = MAX(_maxWakeLateTicks, woke - wakeAt);
+        uint64_t cycleStart = MIN(wakeAt, woke);
+        BOOL inCycle = NO;
+        if (workInterval) {
+            inCycle = os_workgroup_interval_start(workInterval, cycleStart, cycleStart + period, NULL) == 0;
+            if (!inCycle) _cycleStartFailures++;
+        }
         @autoreleasepool {
             [self pump];
         }
@@ -552,12 +575,14 @@ static void *MediaThreadMain(void *context) {
         double idle = _eventDriven ? [self eventWaitSeconds] : 0;
         if (idle > 0) {
             // Event driven: off the grid until the data handler, the pacing budget or the idle limit wakes it
+            uint64_t asleep = now;
             deadline = now + MAX(BBSecondsToTicks(idle), minimumWait);
             while (_running && !_dataArrived && now < deadline) {
                 struct timespec wait = RelativeTimespec(deadline - now);
                 pthread_cond_timedwait_relative_np(&_cond, &_lock, &wait);
                 now = mach_absolute_time();
             }
+            wakeAt = _dataArrived ? MAX(MIN(deadline, _dataArrivedTicks), asleep) : deadline;
             _dataArrived = NO;
             deadline = now;
             continue;
@@ -565,6 +590,7 @@ static void *MediaThreadMain(void *context) {
         deadline += period;
         // Late (held off, or a long pump): continue the grid from now rather than catching up with back-to-back pumps
         if (deadline < now + minimumWait) deadline = now + minimumWait;
+        wakeAt = deadline;
         while (_running && now < deadline) {
             struct timespec wait = RelativeTimespec(deadline - now);
             pthread_cond_timedwait_relative_np(&_cond, &_lock, &wait);
@@ -580,6 +606,7 @@ static void *MediaThreadMain(void *context) {
 // The fetch thread: new sound is readable. Wakes the media thread if it sleeps (event driven)
 - (void)dataArrived {
     pthread_mutex_lock(&_lock);
+    if (!_dataArrived) _dataArrivedTicks = mach_absolute_time();
     _dataArrived = YES;
     pthread_cond_signal(&_cond);
     pthread_mutex_unlock(&_lock);
@@ -939,14 +966,19 @@ static void *MediaThreadMain(void *context) {
     NSString *blockInfo = deltaBlocked > 0
         ? [NSString stringWithFormat:@"%llu (+%llu, max %.0f ms)", blockedWrites, deltaBlocked, maxBlockMs]
         : [NSString stringWithFormat:@"%llu (+0)", blockedWrites];
-    BBLog(@"%@ streamed %.0f s: %.1f s of audio, %llu packets, recent bitrate %.1f kbps (encoder target %.0f), encode avg %.2f ms, max %.2f ms, no packet out %llu times, buffer full %@, dropped %llu samples, write failures %llu, partial writes %llu%@, %@",
+    NSString *intervalInfo = _workIntervalJoined
+        ? [NSString stringWithFormat:@"work interval joined, cycle start failures %llu", _cycleStartFailures] : @"no work interval";
+    BBLog(@"%@ streamed %.0f s: %.1f s of audio, %llu packets, recent bitrate %.1f kbps (encoder target %.0f), encode avg %.2f ms, max %.2f ms, no packet out %llu times, buffer full %@, dropped %llu samples, write failures %llu, partial writes %llu%@, media thread woke up to %.1f ms late, %@, %@",
         _label, elapsed, _framesConsumed / _rate, _packets, kbps, _encoder.bitrateKbps, _encodeCount ? _encodeSeconds / _encodeCount * 1000 : 0,
-        _encodeMax * 1000, _emptyCalls, blockInfo, _droppedFrames, _failedWrites, (uint64_t)_partialWrites, captureInfo, [self blockSummary]);
+        _encodeMax * 1000, _emptyCalls, blockInfo, _droppedFrames, _failedWrites, (uint64_t)_partialWrites, captureInfo,
+        BBTicksToSeconds(_maxWakeLateTicks) * 1000, intervalInfo, [self blockSummary]);
     _lastStatsTime = elapsed;
     _lastStatsBytes = _bytes;
     _lastStatsBlocked = blockedWrites;
     _encodeMax = 0;
     _maxBlockSeconds = 0;
+    _cycleStartFailures = 0;
+    _maxWakeLateTicks = 0;
 }
 
 // Write blocks so far (a block still going on included), for the periodic stats and the totals; both lines give the partial

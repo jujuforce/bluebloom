@@ -132,6 +132,25 @@ static BOOL LogContains(NSString *text) {
     return NO;
 }
 
+// The media thread figures of the last 10 s stats line for a label: the longest it woke late (ms) and whether it joined its
+// work interval, with the cycles that could not start. NO when there is no such line
+static BOOL ParseWakeStats(NSString *label, double *lateMs, BOOL *joined, unsigned long long *startFailures) {
+    NSString *marker = [label stringByAppendingString:@" streamed "];
+    [gLogLock lock];
+    NSArray<NSString *> *lines = [gLogLines copy];
+    [gLogLock unlock];
+    for (NSString *line in lines.reverseObjectEnumerator) {
+        if (![line containsString:marker]) continue;
+        NSRange range = [line rangeOfString:@"media thread woke up to "];
+        if (range.location == NSNotFound) return NO;
+        const char *text = [line substringFromIndex:NSMaxRange(range)].UTF8String;
+        *startFailures = 0;
+        *joined = sscanf(text, "%lf ms late, work interval joined, cycle start failures %llu", lateMs, startFailures) == 2;
+        return *joined || sscanf(text, "%lf ms late, no work interval", lateMs) == 1;
+    }
+    return NO;
+}
+
 #pragma mark - SystemAudioSource without a device
 
 static void *IvarAddress(id object, const char *name, const char *encodingPrefix) {
@@ -654,6 +673,12 @@ static const int kMaxAttempts = 3;
 @property (nonatomic) double lateMediaThreadSeconds;
 // The codec's CodecPreset identifier (nil: its default)
 @property (nonatomic, copy) NSNumber *preset;
+// From this many seconds on (0: never), another thread takes the streamer's lock every millisecond through a control call
+// (encoder) and records how long it waited
+@property (nonatomic) double lockProbeFrom;
+// At this many seconds (0: never), another thread holds the streamer's lock for 30 ms (a replaceEncoderWith: factory that
+// takes that long and gives no encoder), so the media thread wakes at least that late
+@property (nonatomic) double holdLockAt;
 // Bluetooth LE coexistence: LinkReader holes and stallFraction, and the encoder at the engine's 2-DH3 cap (shortPackets)
 @property (nonatomic, copy) NSArray<NSArray<NSNumber *> *> *holes;
 @property (nonatomic) double stallFraction;
@@ -690,6 +715,9 @@ static const int kMaxAttempts = 3;
 @property (nonatomic) uint16_t encoderMTU;
 @property (nonatomic) size_t maxPacketBytes;  // largest packet the link carried
 @property (nonatomic) MediaStreamerBlockStats blockStats;
+@property (nonatomic) NSUInteger lockWaits;  // lockProbeFrom: control calls made
+@property (nonatomic) double lockWaitP90Ms;
+@property (nonatomic) double lockWaitMaxMs;
 // Checks
 @property (nonatomic, readonly) NSMutableArray<NSString *> *lines;
 @property (nonatomic) int failures;
@@ -728,6 +756,8 @@ static const int kMaxAttempts = 3;
     scenario.countWakeups = _countWakeups;
     scenario.lateMediaThreadSeconds = _lateMediaThreadSeconds;
     scenario.preset = _preset;
+    scenario.lockProbeFrom = _lockProbeFrom;
+    scenario.holdLockAt = _holdLockAt;
     scenario.holes = _holes;
     scenario.stallFraction = _stallFraction;
     scenario.shortPackets = _shortPackets;
@@ -989,6 +1019,37 @@ static const int kMaxAttempts = 3;
     _handlerInstalled = capture.dataHandler != nil;
     SignalingCaptureSource *counting = [capture isKindOfClass:SignalingCaptureSource.class] ? (SignalingCaptureSource *)capture : nil;
     uint64_t wakeupsAtStart = counting.wakeups, emptyAtStart = counting.emptyWakeups;
+    // The lock probe: waits in ms, written by the probe thread until probeStop, read after it signalled probeDone
+    enum { kMaxLockWaits = 20000 };
+    double *lockWaits = calloc(kMaxLockWaits, sizeof(double));
+    __block NSUInteger lockWaitCount = 0;
+    __block _Atomic bool probeStop = false;
+    dispatch_semaphore_t probeDone = dispatch_semaphore_create(0);
+    if (_holdLockAt > 0) {
+        uint64_t holdAt = origin + BBSecondsToTicks(_holdLockAt);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            mach_wait_until(holdAt);
+            [streamer replaceEncoderWith:^id<A2DPEncoder> {
+                mach_wait_until(mach_absolute_time() + BBSecondsToTicks(0.03));
+                return nil;
+            }];
+        });
+    }
+    if (_lockProbeFrom > 0) {
+        uint64_t probeFrom = origin + BBSecondsToTicks(_lockProbeFrom);
+        NSThread *probe = [[NSThread alloc] initWithBlock:^{
+            mach_wait_until(probeFrom);
+            while (!atomic_load(&probeStop) && lockWaitCount < kMaxLockWaits) {
+                uint64_t before = mach_absolute_time();
+                (void)streamer.encoder;
+                lockWaits[lockWaitCount++] = Seconds(mach_absolute_time() - before) * 1000;
+                mach_wait_until(mach_absolute_time() + BBSecondsToTicks(0.001));
+            }
+            dispatch_semaphore_signal(probeDone);
+        }];
+        probe.qualityOfService = NSQualityOfServiceUserInteractive;
+        [probe start];
+    }
 
     for (NSArray<NSNumber *> *step in _link) {
         mach_wait_until(origin + BBSecondsToTicks(step[0].doubleValue));
@@ -999,6 +1060,18 @@ static const int kMaxAttempts = 3;
         mach_wait_until(mach_absolute_time() + BBSecondsToTicks(0.01));
     }
     _elapsed = SecondsSince(origin);
+    if (_lockProbeFrom > 0) {
+        atomic_store(&probeStop, true);
+        dispatch_semaphore_wait(probeDone, DISPATCH_TIME_FOREVER);
+        qsort_b(lockWaits, lockWaitCount, sizeof(double), ^int(const void *a, const void *b) {
+            double x = *(const double *)a, y = *(const double *)b;
+            return x < y ? -1 : x > y;
+        });
+        _lockWaits = lockWaitCount;
+        _lockWaitP90Ms = lockWaitCount ? lockWaits[lockWaitCount * 9 / 10] : 0;
+        _lockWaitMaxMs = lockWaitCount ? lockWaits[lockWaitCount - 1] : 0;
+    }
+    free(lockWaits);
     [watch stop];
     // Read before pausing: frames captured after this and still encoded before the pause only make it look less behind,
     // by at most one chunk
@@ -1211,6 +1284,14 @@ static void CheckBlocked(Scenario *s, double blockAt, NSUInteger minSilentDrops,
     double lowAt = [s firstTimeFrom:blockAt kbpsAtLeast:0 atMost:lowKbps];
     [s check:lowAt >= 0 && lowAt - blockAt <= 1.0 format:@"stepped down to <= %.0f kbps within 1 s of the link stopping (after %.2f s)",
         lowKbps, lowAt - blockAt];
+    // While the link stays stopped, a pump returns at once instead of waiting for the send buffer (MediaStreamer
+    // waitForSendBuffer:), so a control call gets the lock between two pumps. Pumps that waited up to 3 ms each would hold
+    // most calls for 1-3 ms
+    if (s.lockProbeFrom > 0) {
+        [s check:s.lockWaits >= 500 && s.lockWaitP90Ms < 1.0
+          format:@"control calls get the lock while the link is stopped: p90 %.2f ms < 1 ms (max %.2f ms, %lu calls)",
+          s.lockWaitP90Ms, s.lockWaitMaxMs, (unsigned long)s.lockWaits];
+    }
 }
 
 // Bluetooth LE HID on the radio (GitHub issue #18), with slow recovery on as the engine turns it on with a Bluetooth LE pointer
@@ -3509,11 +3590,13 @@ int main(void) {
             { "aptx-adaptive-ll-48k-960-silent-fetch", 0, YES },
         };
         for (size_t i = 0; i < sizeof aptxCases / sizeof aptxCases[0]; i++) {
-            Scenario *s = [Scenario capture:@(aptxCases[i].name) codec:@"aptx-adaptive" rate:48000 chunk:960 seconds:6.5 link:healthy];
+            // 11 s: long enough for the first 10 s stats line
+            Scenario *s = [Scenario capture:@(aptxCases[i].name) codec:@"aptx-adaptive" rate:48000 chunk:960 seconds:11 link:healthy];
             s.eventDriven = YES;
             s.silentFetch = aptxCases[i].silentFetch;
             s.lateMediaThreadSeconds = aptxCases[i].lateMs / 1000;
             s.preset = @1;
+            if (aptxCases[i].lateMs > 0) s.holdLockAt = 5;
             s.verify = ^(Scenario *scenario) {
                 CheckCommon(scenario);
                 [scenario check:scenario.startKbps == 265 format:@"aptX Adaptive Low latency at 265 kbps (%.0f)", scenario.startKbps];
@@ -3521,19 +3604,28 @@ int main(void) {
                     scenario.captureDropped / scenario.rate];
                 [scenario check:scenario.audioSeconds >= scenario.elapsed - 0.3 format:@"%.2f s of audio sent in %.2f s",
                     scenario.audioSeconds, scenario.elapsed];
-                double behindLimit = scenario.silentFetch ? 0.08 + (double)scenario.chunk / scenario.rate : 0.1;
-                [scenario check:scenario.behindSeconds <= behindLimit format:@"encoding keeps up with capture (behind %.0f ms <= %.0f ms)",
-                    scenario.behindSeconds * 1000, behindLimit * 1000];
+                [scenario check:scenario.behindSeconds <= 0.1 format:@"encoding keeps up with capture (behind %.0f ms <= 100 ms)",
+                    scenario.behindSeconds * 1000];
                 [scenario note:@"largest burst: %.1f ms of sound within 5 ms", [scenario largestBurstSeconds:0.005] * 1000];
-                // Without late wakeups at most one burst (1.25 packets, 12.5 ms) plus 10 ms paced at 1.15x: 24 ms. Idle time
-                // adding up would give up to 57.5 ms (50 ms at 1.15x). A late wakeup may catch up that much, plus what was left
-                // of the budget (under one 2 ms encode call)
+                // At most one refill's budget plus 10 ms paced at 1.15x (11.5 ms). Without late wakeups a refill gives at most
+                // one burst (1.25 packets, 12.5 ms): 24 ms. Idle time adding up would give up to 57.5 ms (50 ms at 1.15x) plus
+                // the pacing. After a late wakeup a refill gives at most those 57.5 ms (what was left of the budget is dropped
+                // once the credit passes one burst): 69 ms
                 double burst = [scenario largestBurstSeconds:0.010];
-                double burstLimit = scenario.lateMediaThreadSeconds > 0 ? 0.0595 : 0.024;
+                double burstLimit = scenario.lateMediaThreadSeconds > 0 ? 0.069 : 0.024;
                 [scenario check:burst > 0 && burst <= burstLimit format:@"largest burst %.1f ms of sound within 10 ms <= %.1f ms",
                     burst * 1000, burstLimit * 1000];
                 NSString *joinFailure = [scenario.name stringByAppendingString:@" media thread: could not join an audio work interval"];
                 [scenario check:!LogContains(joinFailure) format:@"media thread joined its audio work interval"];
+                // The stats line tells a Game Mode run whether the work interval is in force and whether wakeups were late
+                double lateMs = -1;
+                BOOL joined = NO;
+                unsigned long long startFailures = 0;
+                BOOL parsed = ParseWakeStats(scenario.name, &lateMs, &joined, &startFailures);
+                BOOL lateOK = scenario.holdLockAt > 0 ? lateMs >= 25 : lateMs >= 0;
+                [scenario check:parsed && joined && startFailures == 0 && lateOK
+                  format:@"stats line: work interval joined (%s), cycle start failures %llu, media thread woke up to %.1f ms late%s",
+                  joined ? "yes" : "no", startFailures, lateMs, scenario.holdLockAt > 0 ? " (>= 25 ms: lock held 30 ms)" : ""];
             };
             // A held-off media thread also holds the fetch thread off (it waits for the streamer's lock to announce new sound):
             // that lateness is the scenario itself, not the test machine. The silent fetch sends up to 50 ms late by design
@@ -3557,6 +3649,7 @@ int main(void) {
             NSUInteger silentDrops = blockedCases[i].silentDrops;
             double lowKbps = blockedCases[i].lowKbps;
             s.verify = ^(Scenario *scenario) { CheckBlocked(scenario, blockAt, silentDrops, lowKbps); };
+            s.lockProbeFrom = blockAt + 0.5;
             s.stallLimitMs = 25;
             [group1 addObject:s];
         }
