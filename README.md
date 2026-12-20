@@ -61,11 +61,9 @@ The checks so far run without headphones. The encoder gives byte for byte the sa
 
 ### Download
 
-1. Download `BlueBloom-<version>.dmg` from [Releases](https://github.com/theaAU/bluebloom/releases), open it and drag Blue Bloom to Applications.
-2. Open Blue Bloom. It isn't signed with an Apple Developer ID yet, so macOS blocks it the first time: go to **System Settings › Privacy & Security** and click **Open Anyway**.
-3. Allow Bluetooth access, read the first-run notice, and install the Blue Bloom audio device when asked. This needs an administrator password once.
+This fork has no prebuilt download. Build it from source as below. The first time Blue Bloom opens, allow Bluetooth access, read the first-run notice, and install the Blue Bloom audio device when asked. This needs an administrator password once.
 
-After each update macOS asks for Bluetooth access again, because the app isn't signed with a Developer ID yet.
+After a rebuild macOS may ask for Bluetooth access again, because the app isn't signed with a Developer ID.
 
 ### Build from source
 
