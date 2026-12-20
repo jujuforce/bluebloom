@@ -14,4 +14,14 @@ description = "Encode a test tone with every codec, no headphones needed"
 run = [
   "bazelisk build //CLI:bluebloom",
   "bazel-bin/CLI/bluebloom codectest",
+  "bazel-bin/CLI/bluebloom codectest --preset aptx-adaptive=265",
+  # The 2-DH5 cap of 675 bytes is below what LDAC takes (679), so at that MTU only the aptX Adaptive lines decide
+  """
+  for preset in abr 265; do
+    bazel-bin/CLI/bluebloom codectest --mtu 675 --preset aptx-adaptive=$preset | awk '
+      { print }
+      /^aptX Adaptive / { lines++; if (!/ passed /) bad++ }
+      END { if (!lines || bad) { print "aptX Adaptive did not pass at MTU 675"; exit 1 } }' || exit 1
+  done
+  """,
 ]
