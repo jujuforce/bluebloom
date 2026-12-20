@@ -14,7 +14,8 @@
 // and NaN), and media packets the socket takes only part of going out exactly once, byte for byte. The event-driven path
 // of the virtual device (SystemAudioSource signalsData / dataHandler): the same healthy-link checks with the media thread
 // sleeping between arrivals, far fewer wakeups than the 2 ms grid, the handler installed at start and removed at pause, and
-// streaming going on at the idle limit when the fetch never announces anything.
+// streaming going on at the idle limit when the fetch never announces anything, and aptX Adaptive Low latency keeping up with
+// capture also when the media thread gets the CPU 25 ms late at every wakeup (macOS Game Mode).
 // Bluetooth LE mouse and keyboard coexistence (GitHub issue #18): a link with periodic holes where a 7.5 ms mouse and a 15 ms
 // keyboard take the radio (a packet only goes out when its whole airtime fits between two holes, so 2-DH5 packets wait for the
 // long gaps while 2-DH3 packets fit the short ones), head-of-line retransmission stalls of 2-5 ms, and an intermittent load
@@ -201,6 +202,32 @@ static BOOL OnMediaThread(void) {
     size_t read = [super read:output frames:frames];
     if (read > 0 && OnMediaThread()) _readSinceWakeup = YES;
     return read;
+}
+
+@end
+
+// The media thread getting the CPU late, as under macOS Game Mode (2026-12-20, Stardew Valley: the stream took sound at about
+// half real time with the link idle, and an aptX Adaptive encode call of 0.04 ms took up to 27 ms). The first availableFrames
+// call of each wakeup (the pacing refill at the start of a pump) holds the thread off for lateSeconds, so every pump starts that
+// much after the thread asked to run
+@interface LateMediaThreadSource : SignalingCaptureSource
+@property (nonatomic) double lateSeconds;
+@end
+
+@implementation LateMediaThreadSource {
+    uint64_t _lastAskTicks;  // media thread only
+}
+
+- (size_t)availableFrames {
+    if (OnMediaThread()) {
+        uint64_t now = mach_absolute_time();
+        if (now - _lastAskTicks > BBSecondsToTicks(0.0005)) {
+            mach_wait_until(now + BBSecondsToTicks(_lateSeconds));
+            now = mach_absolute_time();
+        }
+        _lastAskTicks = now;
+    }
+    return [super availableFrames];
 }
 
 @end
@@ -566,7 +593,9 @@ static uint16_t ShortPacketMTU(CodecID codecID, double rate, CodecOptions *optio
     return configuration ? [codec shortPacketMTUForOutMTU:kOutMTU configuration:configuration] : kOutMTU;
 }
 
-static id<A2DPEncoder> MakeEncoderAtMTU(CodecID codecID, double rate, NSString *deviceKey, uint16_t mtu, NSString **error) {
+// preset: the codec's CodecPreset identifier, nil for its default
+static id<A2DPEncoder> MakeEncoderWithPreset(CodecID codecID, double rate, NSString *deviceKey, uint16_t mtu, NSNumber *preset,
+                                             NSString **error) {
     A2DPCodec *codec = [A2DPCodec codecWithID:codecID];
     if (!codec) {
         *error = [NSString stringWithFormat:@"codec %@ is not registered", codecID];
@@ -574,12 +603,17 @@ static id<A2DPEncoder> MakeEncoderAtMTU(CodecID codecID, double rate, NSString *
     }
     CodecOptions *options = [CodecOptions new];
     options.deviceAddress = deviceKey;  // keeps each scenario's adaptive bitrate backoff state apart
+    if (preset) options.presets = @{ codecID: preset };
     CodecConfiguration *configuration = [codec configurationForCapability:codec.fullCapabilityElement sampleRate:rate options:options];
     if (!configuration) {
         *error = [NSString stringWithFormat:@"no %@ configuration at %.0f Hz", codecID, rate];
         return nil;
     }
     return [codec encoderForConfiguration:configuration outMTU:mtu options:options error:error];
+}
+
+static id<A2DPEncoder> MakeEncoderAtMTU(CodecID codecID, double rate, NSString *deviceKey, uint16_t mtu, NSString **error) {
+    return MakeEncoderWithPreset(codecID, rate, deviceKey, mtu, nil, error);
 }
 
 static id<A2DPEncoder> MakeEncoder(CodecID codecID, double rate, NSString *deviceKey, NSString **error) {
@@ -606,6 +640,10 @@ static const int kMaxAttempts = 3;
 @property (nonatomic) BOOL eventDriven;
 @property (nonatomic) BOOL silentFetch;
 @property (nonatomic) BOOL countWakeups;
+// Event driven with the media thread held off this long at every wakeup (LateMediaThreadSource), 0 for none
+@property (nonatomic) double lateMediaThreadSeconds;
+// The codec's CodecPreset identifier (nil: its default)
+@property (nonatomic, copy) NSNumber *preset;
 // Bluetooth LE coexistence: LinkReader holes and stallFraction, and the encoder at the engine's 2-DH3 cap (shortPackets)
 @property (nonatomic, copy) NSArray<NSArray<NSNumber *> *> *holes;
 @property (nonatomic) double stallFraction;
@@ -678,6 +716,8 @@ static const int kMaxAttempts = 3;
     scenario.eventDriven = _eventDriven;
     scenario.silentFetch = _silentFetch;
     scenario.countWakeups = _countWakeups;
+    scenario.lateMediaThreadSeconds = _lateMediaThreadSeconds;
+    scenario.preset = _preset;
     scenario.holes = _holes;
     scenario.stallFraction = _stallFraction;
     scenario.shortPackets = _shortPackets;
@@ -871,7 +911,7 @@ static const int kMaxAttempts = 3;
     // A fresh adaptive bitrate backoff state for every attempt (it is kept per key across encoders)
     NSString *key = [NSString stringWithFormat:@"test/%@/%d", _name, _attempt];
     _encoderMTU = _shortPackets ? ShortPacketMTU(_codec, _rate, [CodecOptions new]) : kOutMTU;
-    id<A2DPEncoder> inner = MakeEncoderAtMTU(_codec, _rate, key, _encoderMTU, &error);
+    id<A2DPEncoder> inner = MakeEncoderWithPreset(_codec, _rate, key, _encoderMTU, _preset, &error);
     if (!inner) {
         self.setupError = error ?: @"no encoder";
         close(fds[0]);
@@ -891,7 +931,10 @@ static const int kMaxAttempts = 3;
     uint64_t capturedAtStart = 0;
     id<PCMSource> source;
     if (_chunk > 0) {
-        capture = MakeCaptureSourceOfClass(_eventDriven || _countWakeups ? SignalingCaptureSource.class : SystemAudioSource.class, _rate);
+        Class sourceClass = _lateMediaThreadSeconds > 0 ? LateMediaThreadSource.class
+                          : _eventDriven || _countWakeups ? SignalingCaptureSource.class : SystemAudioSource.class;
+        capture = MakeCaptureSourceOfClass(sourceClass, _rate);
+        if (_lateMediaThreadSeconds > 0) ((LateMediaThreadSource *)capture).lateSeconds = _lateMediaThreadSeconds;
         if (!_eventDriven && _countWakeups) ((SignalingCaptureSource *)capture).signals = NO;
         producer = [[BurstProducer alloc] initWithSource:capture rate:_rate chunk:_chunk];
         producer.signalsData = _eventDriven && !_silentFetch;
@@ -3438,6 +3481,32 @@ int main(void) {
         silentFetch.verify = ^(Scenario *s) { CheckSilentFetch(s); };
         silentFetch.stallLimitMs = 25;
         [group1 addObject:silentFetch];
+        // aptX Adaptive Low latency (96 frames per encode call, 480-frame packets) from the virtual device, on time and with the
+        // media thread getting the CPU 25 ms late at every wakeup, as under macOS Game Mode. Encoding must keep up with capture
+        // either way: a late wakeup owes about 1.15 x 25 ms of sound, and a thread that only gets to send 1.25 packets (12.5 ms)
+        // per wakeup falls to about half real time, and the capture queue then throws away 0.3 s at a time
+        for (NSNumber *lateMs in @[@0, @25]) {
+            NSString *name = lateMs.intValue ? [NSString stringWithFormat:@"aptx-adaptive-ll-48k-960-event-late-%@ms", lateMs]
+                                             : @"aptx-adaptive-ll-48k-960-event";
+            Scenario *s = [Scenario capture:name codec:@"aptx-adaptive" rate:48000 chunk:960 seconds:6.5 link:healthy];
+            s.eventDriven = YES;
+            s.lateMediaThreadSeconds = lateMs.doubleValue / 1000;
+            s.preset = @1;
+            s.verify = ^(Scenario *scenario) {
+                CheckCommon(scenario);
+                [scenario check:scenario.startKbps == 265 format:@"aptX Adaptive Low latency at 265 kbps (%.0f)", scenario.startKbps];
+                [scenario check:scenario.captureDropped == 0 format:@"no capture frames dropped (%llu, %.2f s)", scenario.captureDropped,
+                    scenario.captureDropped / scenario.rate];
+                [scenario check:scenario.audioSeconds >= scenario.elapsed - 0.3 format:@"%.2f s of audio sent in %.2f s",
+                    scenario.audioSeconds, scenario.elapsed];
+                [scenario check:scenario.behindSeconds <= 0.1 format:@"encoding keeps up with capture (behind %.0f ms <= 100 ms)",
+                    scenario.behindSeconds * 1000];
+            };
+            // A held-off media thread also holds the fetch thread off (it waits for the streamer's lock to announce new sound):
+            // that lateness is the scenario itself, not the test machine
+            if (lateMs.intValue) s.stallLimitMs = 1000;
+            [group1 addObject:s];
+        }
         // The link stops dead for 2 s (shorter than the 3 s stall report) and stays stopped: adaptive bitrate keeps stepping
         // down on the wall clock with nothing encoded. Here rather than with the congestion scenarios: only one SBC encoder
         // can exist at a time, so the two SBC scenarios must not run side by side
