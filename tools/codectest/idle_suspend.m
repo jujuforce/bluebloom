@@ -194,6 +194,14 @@ static void TestSoundEvents(void) {
     DrainMainQueue();
     Check(session.starts == 1, @"a timer racing queued sound sends just one START");
 
+    session = SuspendedSession(NO, 3);
+    [session idleTick];
+    float samples[4410 * 2] = {0};
+    samples[2205 * 2] = 0.25f;
+    [session.capture receiveChunk:samples frames:4410 rate:44100];
+    DrainMainQueue();
+    Check(session.starts == 1, @"sound converted from 44.1 to 48 kHz sends one START before the next tick");
+
     session = SuspendedSession(NO, 0.1);
     [session idleTick];
     Fetch(session, YES);
