@@ -43,6 +43,7 @@ cc_library(
 # Upstream's parity harness against the reference vectors in tests/vectors: prints PASS or FAIL per group.
 cc_test(
     name = "parity",
+    size = "small",
     srcs = ["native/clean/tests/parity.c"],
     args = [package_name() + "/tests/vectors"],
     copts = ENCODER_COPTS,
@@ -71,6 +72,7 @@ cc_library(
 # Upstream's allocation audit: construction may allocate, the steady-state encoder and stream loops must not.
 cc_test(
     name = "no_alloc",
+    size = "small",
     srcs = ["native/clean/tests/no_alloc.c"],
     copts = ENCODER_COPTS + [
         "-D__real_malloc=malloc",

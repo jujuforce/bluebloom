@@ -7,7 +7,7 @@ run = "bazelisk build //App:BlueBloom //CLI:bluebloom"
 
 [tasks.test]
 description = "Run the offline codec tests"
-run = "bazelisk test //tools/codectest:all"
+run = "bazelisk test //tools/codectest:all //third_party/aptx-adaptive:all"
 
 [tasks.codectest]
 description = "Encode a test tone with every codec, no headphones needed"
