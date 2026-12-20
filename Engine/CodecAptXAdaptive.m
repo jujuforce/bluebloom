@@ -4,8 +4,10 @@
 // (caps.c, session.c at 3ed4d68), which matches the hardware-tested aptx-linux sender for the Bowers & Wilkins Px7 S2e.
 // Media packet: 12-byte RTP header (SSRC 0xA3 high quality, 0xA1 low latency, timestamp = samples per channel of the packet)
 // followed by one codec packet from aptx_stream_push. Adaptive bitrate: BitrateAdapter moves the stream along its level ladder.
-// The encode path allocates nothing, takes no lock and logs nothing. Packet slots, the PCM block and the fade table are made
-// beforehand, and a returned packet stays valid until the encode call after next.
+// A preset change between high quality and low latency switches in place, as aptx-adaptive-linux session.c does: 4800-frame
+// fade-out, 900 ms of silence with packets flowing and the stream reset to the other profile 200 ms in, 4800-frame fade-in.
+// The encode path allocates nothing, takes no lock and logs nothing. Packet slots for both profiles, the PCM block and the fade
+// table are made beforehand, and a returned packet stays valid until the encode call after next.
 
 #import "A2DPCodec.h"
 #import "A2DPProtocol.h"
@@ -56,6 +58,10 @@ static const uint32_t kSSRCLowLatency = 0xA1;
 
 enum { kStartLevel = 3, kLowestLevel = 2, kHighestLevel = 7 };
 enum { kFadeFrames = 4800, kChannels = 2 };
+// A switch between high quality and low latency: fade-out, 900 ms of silence with the reset 200 ms in, fade-in
+enum { kSwitchSilenceMs = 900, kSwitchResetMs = 200 };
+
+typedef enum { FadeSteady, FadeStartMute, FadeOut, FadeSilence, FadeIn } FadeKind;
 
 enum { kPresetAdaptive = 0, kPresetLowLatency = 1 };
 
@@ -144,6 +150,46 @@ static double NominalKbps(struct aptx_config config) {
     return bitrate / 1000.0;
 }
 
+// The gain of the next frame, moving through the start mute and the switch's phases
+static double NextGain(FadeKind *fade, uint32_t *frame, BOOL switching, uint32_t mute, uint32_t silence) {
+    double gain = 0;
+    switch (*fade) {
+        case FadeSteady:
+            return 1;
+        case FadeStartMute:
+            if (++*frame >= mute) {
+                *fade = FadeIn;
+                *frame = 0;
+            }
+            break;
+        case FadeOut:
+            gain = gFadeGain[kFadeFrames - 1 - *frame];
+            if (++*frame >= kFadeFrames) {
+                *fade = FadeSilence;
+                *frame = 0;
+            }
+            break;
+        case FadeSilence:
+            if (++*frame >= silence && !switching) {
+                *fade = FadeIn;
+                *frame = 0;
+            }
+            break;
+        case FadeIn:
+            gain = gFadeGain[*frame];
+            if (++*frame >= kFadeFrames) {
+                *fade = FadeSteady;
+                *frame = 0;
+            }
+            break;
+    }
+    return gain;
+}
+
+static BOOL Switching(const struct aptx_stream *stream, struct aptx_config config) {
+    return aptx_stream_config(stream).profile != config.profile;
+}
+
 #pragma mark - Encoder
 
 @interface AptXAdaptiveEncoder : NSObject <A2DPEncoder>
@@ -155,13 +201,17 @@ static double NominalKbps(struct aptx_config config) {
 
 @implementation AptXAdaptiveEncoder {
     struct aptx_stream *_stream;
-    struct aptx_config _config;
+    struct aptx_config _config;     // its profile is the last applied configuration's, which the stream reaches at a switch's reset
     size_t _budget;
     uint16_t _outMTU;
     size_t _framesPerCall;
     int32_t *_pcm;
     uint32_t _muteFrames;
-    uint32_t _fadeFrame;        // frames since the stream opened, counted until the mute and the fade-in are over
+    uint32_t _silenceFrames;
+    uint32_t _resetFrames;
+    FadeKind _fade;
+    uint32_t _fadeFrame;        // frames into the current fade phase
+    BOOL _atPacketBoundary;     // the stream holds no PCM of a packet under way
     BOOL _encodedSinceStart;
     NSMutableData *_slots[2][2];
     NSArray<NSData *> *_slotPackets[2][2];
@@ -171,7 +221,7 @@ static double NominalKbps(struct aptx_config config) {
     unsigned _nextSlot;
     uint16_t _sequence;
     uint32_t _timestamp;
-    BitrateAdapter *_adapter;   // high quality only
+    BitrateAdapter *_adapter;   // while the configured profile is high quality
     uint8_t _tierLevels[kHighestLevel + 1];
     NSString *_guardKey;
 }
@@ -192,9 +242,16 @@ static double NominalKbps(struct aptx_config config) {
         _framesPerCall = FramesPerCall(config.sample_rate, config.level == APTX_LEVEL_R2, _budget);
         _pcm = calloc(_framesPerCall * kChannels, sizeof(int32_t));
         _muteFrames = config.sample_rate / 50;
+        _silenceFrames = config.sample_rate / 1000 * kSwitchSilenceMs;
+        _resetFrames = config.sample_rate / 1000 * kSwitchResetMs;
+        _fade = FadeStartMute;
+        _atPacketBoundary = YES;
         _noPackets = @[];
-        [self makeSlotsForProfile:config.profile];
-        if (config.profile == APTX_PROFILE_HQ) [self makeAdapter];
+        [self makeSlotsForProfile:config.profile row:aptx_stream_row(_stream)];
+        if (config.profile == APTX_PROFILE_HQ) {
+            [self makeAdapter];
+            [self followAdapter];
+        }
     }
     return self;
 }
@@ -204,8 +261,8 @@ static double NominalKbps(struct aptx_config config) {
     free(_pcm);
 }
 
-- (void)makeSlotsForProfile:(enum aptx_profile)profile {
-    size_t payload = aptx_stream_row(_stream).packet_bytes;
+- (void)makeSlotsForProfile:(enum aptx_profile)profile row:(struct aptx_row)row {
+    size_t payload = row.packet_bytes;
     if (_slots[profile][0] && _slotPayload[profile] == payload) return;
     for (int i = 0; i < 2; i++) {
         _slots[profile][i] = [NSMutableData dataWithLength:kRTPHeaderBytes + payload];
@@ -215,31 +272,40 @@ static double NominalKbps(struct aptx_config config) {
     _slotPayload[profile] = payload;
 }
 
-// Tiers are the levels from 2 up whose row keeps the packet size and changes the bitrate, highest first (R1: levels 4, 3, 2)
+// Tiers are the high-quality levels from 2 up whose row keeps the packet size and changes the bitrate, highest first (R1:
+// levels 4, 3, 2)
 - (void)makeAdapter {
+    struct aptx_config config = _config;
+    config.profile = APTX_PROFILE_HQ;
+    struct aptx_row start;
+    _adapter = nil;
+    if (aptx_table_row_for(config, _budget, &start) != APTX_OK) return;
     uint8_t levels[kHighestLevel + 1];
     NSMutableArray<NSNumber *> *kbps = [NSMutableArray array];
     int count = 0;
     uint32_t last = 0;
     for (uint8_t level = kLowestLevel; level <= kHighestLevel; level++) {
         struct aptx_row row;
-        if (!aptx_stream_level_row(_stream, level, &row) || (count && row.bitrate == last)) continue;
+        if (aptx_table_row_at_level(config, _budget, level, &row) != APTX_OK || row.packet_bytes != start.packet_bytes ||
+            (count && row.bitrate == last)) {
+            continue;
+        }
         levels[count++] = level;
         last = row.bitrate;
         [kbps insertObject:@(row.bitrate / 1000.0) atIndex:0];
     }
     if (count == 0) return;
-    int start = 0;
+    int first = 0;
     for (int i = 0; i < count; i++) {
         _tierLevels[i] = levels[count - 1 - i];
-        if (_tierLevels[i] > kStartLevel) start = i + 1;
+        if (_tierLevels[i] > kStartLevel) first = i + 1;
     }
-    start = MIN(start, count - 1);
-    _adapter = [[BitrateAdapter alloc] initWithName:@"aptX Adaptive" tierKbps:kbps startTier:start key:_guardKey];
-    [self followAdapter];
+    first = MIN(first, count - 1);
+    _adapter = [[BitrateAdapter alloc] initWithName:@"aptX Adaptive" tierKbps:kbps startTier:first key:_guardKey];
 }
 
-// The stream's level is the adapter's tier, also when a saved lockout starts the adapter below level 3
+// The stream's level is the adapter's tier, also when a saved lockout starts the adapter below level 3. Called where no packet
+// is under way: at the start, at a switch's reset, and after the start hook
 - (void)followAdapter {
     if (!_adapter || !_stream) return;
     aptx_stream_request_level(_stream, _tierLevels[_adapter.tier]);
@@ -260,8 +326,11 @@ static double NominalKbps(struct aptx_config config) {
 - (uint32_t)rtpTimestamp { return _timestamp; }
 - (void)setRtpTimestamp:(uint32_t)timestamp { _timestamp = timestamp; }
 
+// Only a high-quality stream takes levels. During a switch to high quality the reset sets the level from the tier instead
 - (void)tickAdaptiveBitrate:(double)dt queueDepth:(NSUInteger)depth {
-    if (_adapter && _stream && [_adapter updateWithDepth:depth seconds:dt]) aptx_stream_request_level(_stream, _tierLevels[_adapter.tier]);
+    if (_adapter && _stream && [_adapter updateWithDepth:depth seconds:dt] && aptx_stream_config(_stream).profile == APTX_PROFILE_HQ) {
+        aptx_stream_request_level(_stream, _tierLevels[_adapter.tier]);
+    }
 }
 
 - (void)braceFor:(double)seconds {
@@ -269,9 +338,15 @@ static double NominalKbps(struct aptx_config config) {
 }
 
 // A fresh stream for every START: no PCM, deficit or predictor state from before the pause, and the start mute and fade-in
-// again. The RTP sequence keeps counting
+// again. A switch in progress ends here, at the profile of the last applied configuration. The RTP sequence keeps counting
 - (void)streamWillStart {
-    if (!_encodedSinceStart) return;
+    BOOL switching = _stream && Switching(_stream, _config);
+    _fade = FadeStartMute;
+    _fadeFrame = 0;
+    if (_stream && !_encodedSinceStart && !switching) {
+        aptx_stream_hold_level(_stream, 0);
+        return;
+    }
     aptx_stream_free(_stream);
     _stream = aptx_stream_new(_config, _budget);
     if (!_stream) {
@@ -279,21 +354,90 @@ static double NominalKbps(struct aptx_config config) {
         return;
     }
     [self followAdapter];
-    _fadeFrame = 0;
+    _atPacketBoundary = YES;
     _encodedSinceStart = NO;
-    BBLog(@"aptX Adaptive: stream restarted at level %u, opening with the start mute and fade-in", aptx_stream_level(_stream));
+    BBLog(@"aptX Adaptive: stream restarted in %@%@ at level %u, opening with the start mute and fade-in", ProfileName(_config.profile),
+          switching ? @" (ending the switch in progress)" : @"", aptx_stream_level(_stream));
 }
 
-// In place only when nothing the stream uses changes (a preset change that keeps the profile, such as Low latency at 96 kHz)
+// A preset change between high quality and low latency at the same rate and R level switches in place. Everything the switch
+// needs on the media thread (the packet slots, the adapter) is made here, and the media thread runs the fade-out, the silence
+// with the reset and the fade-in. Asking for the streaming profile again mid-switch reverses it
 - (BOOL)applyConfiguration:(CodecConfiguration *)configuration {
     NSDictionary *p = configuration.parameters;
-    return _stream && [configuration.codec isEqualToString:kCodecIDAptXAdaptive] && configuration.sampleRate == _config.sample_rate &&
-           [p[@"profile"] intValue] == (int)_config.profile && [p[@"r2"] boolValue] == (_config.level == APTX_LEVEL_R2);
+    if (!_stream || ![configuration.codec isEqualToString:kCodecIDAptXAdaptive] || configuration.sampleRate != _config.sample_rate ||
+        [p[@"r2"] boolValue] != (_config.level == APTX_LEVEL_R2)) {
+        return NO;
+    }
+    enum aptx_profile target = [p[@"profile"] intValue] == APTX_PROFILE_LL ? APTX_PROFILE_LL : APTX_PROFILE_HQ;
+    if (target == _config.profile) return YES;
+    struct aptx_config config = _config;
+    config.profile = target;
+    struct aptx_row row;
+    if (aptx_table_row_for(config, _budget, &row) != APTX_OK || row.packet_bytes + kRTPHeaderBytes > _outMTU) {
+        BBLog(@"aptX Adaptive: %@ has no packet that fits the media MTU %u at this rate, opening a new encoder", ProfileName(target), _outMTU);
+        return NO;
+    }
+    [self makeSlotsForProfile:target row:row];
+    _config.profile = target;
+    BOOL switching = Switching(_stream, _config);
+    if (target == APTX_PROFILE_HQ) {
+        [self makeAdapter];
+        if (!switching && _adapter) aptx_stream_request_level(_stream, _tierLevels[_adapter.tier]);
+    } else {
+        _adapter = nil;
+    }
+    [self steerFade:switching];
+    if (switching) {
+        BBLog(@"aptX Adaptive: switching to %@ in place (%u kbps, %zu-byte packets): fade-out, %u ms of silence with the reset, fade-in",
+              ProfileName(target), row.bitrate / 1000, row.packet_bytes, kSwitchSilenceMs);
+    } else {
+        BBLog(@"aptX Adaptive: back to %@ before the reset, reversing the switch", ProfileName(target));
+    }
+    return YES;
 }
 
-// In place when the new budget gives the same packets and the same encode block, otherwise a new encoder opens at the new MTU
+// A new target: fading out or in turns around from the mirrored point, the silence goes straight to the fade-in when the
+// stream is already at the target, and the start mute runs into the silence when it is not
+- (void)steerFade:(BOOL)switching {
+    switch (_fade) {
+        case FadeSteady:
+            if (switching) {
+                _fade = FadeOut;
+                _fadeFrame = 0;
+            }
+            break;
+        case FadeStartMute:
+            if (switching) {
+                _fade = FadeSilence;
+                _fadeFrame = 0;
+            }
+            break;
+        case FadeOut:
+            if (!switching) {
+                _fade = FadeIn;
+                _fadeFrame = kFadeFrames - 1 - _fadeFrame;
+            }
+            break;
+        case FadeIn:
+            if (switching) {
+                _fade = FadeOut;
+                _fadeFrame = kFadeFrames - 1 - _fadeFrame;
+            }
+            break;
+        case FadeSilence:
+            if (!switching) {
+                _fade = FadeIn;
+                _fadeFrame = 0;
+            }
+            break;
+    }
+}
+
+// In place when the new budget gives the same packets and the same encode block, otherwise a new encoder opens at the new MTU.
+// Mid-switch a new encoder opens at the target profile
 - (BOOL)applyOutMTU:(uint16_t)outMTU {
-    if (!_stream) return NO;
+    if (!_stream || Switching(_stream, _config)) return NO;
     size_t budget = PacketBudget(outMTU);
     struct aptx_row now, next;
     if (aptx_table_row_for(_config, _budget, &now) != APTX_OK || aptx_table_row_for(_config, budget, &next) != APTX_OK) return NO;
@@ -306,14 +450,25 @@ static double NominalKbps(struct aptx_config config) {
     return YES;
 }
 
-- (void)readPCM:(const uint8_t *)pcm {
+// The in-place reset to the configured profile at a packet boundary, so packet size, period, timestamp and SSRC change from
+// the next packet. Queued PCM (silent by now) is kept. A stream that refuses the row stays where it is and the switch ends
+- (void)resetToConfiguredProfile {
+    struct aptx_row row;
+    if (aptx_table_row_for(_config, _budget, &row) != APTX_OK || aptx_stream_reset(_stream, _config, row) != APTX_OK) {
+        _config.profile = aptx_stream_config(_stream).profile;
+        return;
+    }
+    aptx_stream_hold_level(_stream, 0);
+    if (_config.profile == APTX_PROFILE_HQ) [self followAdapter];
+}
+
+- (void)readPCM:(const uint8_t *)pcm switching:(BOOL)switching {
     size_t frames = _framesPerCall;
     for (size_t i = 0; i < frames * kChannels; i++, pcm += 3) {
         _pcm[i] = (int32_t)((uint32_t)pcm[0] << 8 | (uint32_t)pcm[1] << 16 | (uint32_t)pcm[2] << 24) >> 8;
     }
-    uint32_t fadeEnd = _muteFrames + kFadeFrames;
-    for (size_t f = 0; f < frames && _fadeFrame < fadeEnd; f++, _fadeFrame++) {
-        double gain = _fadeFrame < _muteFrames ? 0 : gFadeGain[_fadeFrame - _muteFrames];
+    for (size_t f = 0; f < frames && _fade != FadeSteady; f++) {
+        double gain = NextGain(&_fade, &_fadeFrame, switching, _muteFrames, _silenceFrames);
         for (uint32_t c = 0; c < kChannels; c++) _pcm[f * kChannels + c] = (int32_t)((double)_pcm[f * kChannels + c] * gain);
     }
 }
@@ -324,8 +479,11 @@ static double NominalKbps(struct aptx_config config) {
         return nil;
     }
     _encodedSinceStart = YES;
-    if (aptx_stream_pending_level(_stream) >= 0) aptx_stream_apply_level_now(_stream);
-    [self readPCM:pcm];
+    if (Switching(_stream, _config) && _fade == FadeSilence && _fadeFrame >= _resetFrames && _atPacketBoundary) [self resetToConfiguredProfile];
+    BOOL switching = Switching(_stream, _config);
+    aptx_stream_hold_level(_stream, switching);
+    if (!switching && aptx_stream_pending_level(_stream) >= 0) aptx_stream_apply_level_now(_stream);
+    [self readPCM:pcm switching:switching];
     enum aptx_profile profile = aptx_stream_config(_stream).profile;
     size_t samples = aptx_stream_samples_per_packet(_stream) / kChannels;
     uint8_t *bytes = _slotBytes[profile][_nextSlot];
@@ -336,6 +494,7 @@ static double NominalKbps(struct aptx_config config) {
         if (error) *error = [NSString stringWithFormat:@"aptX Adaptive encoding error %d", result];
         return nil;
     }
+    _atPacketBoundary = written > 0;
     if (written == 0) return _noPackets;
     if (written != payload) {
         if (error) *error = [NSString stringWithFormat:@"aptX Adaptive packet of %zu bytes, expected %zu", written, payload];
