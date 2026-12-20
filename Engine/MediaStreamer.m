@@ -165,6 +165,7 @@ static void *MediaThreadMain(void *context) {
     uint64_t _lastAbrTicks;
     NSMutableData *_pcm;
     NSMutableArray<NSData *> *_pending;
+    BOOL _pendingHeadPartial;       // _pending[0] is the rest of a packet the socket took only part of
     BOOL _capture;
     BOOL _sourceEnded;
     BOOL _failed;
@@ -424,6 +425,7 @@ static void *MediaThreadMain(void *context) {
     _lateSettled = NO;
     _stallReported = NO;
     _lastAbrTicks = mach_absolute_time();
+    [self restartEncoderStream];
     [self resetPacing];
     _running = YES;
     _dataArrived = NO;
@@ -454,6 +456,23 @@ static void *MediaThreadMain(void *context) {
     pthread_mutex_unlock(&_lock);
     BBLog(@"%@ streaming error: %@", _label, reason);
     if (handler) dispatch_async(dispatch_get_main_queue(), ^{ handler(reason); });
+}
+
+// In start, with the media thread stopped and _lock held. An encoder with a start hook opens a fresh stream, so packets
+// encoded before the pause would reach the headphones ahead of it: drop them, except the rest of a packet already partly
+// written (a half packet would break the packet boundaries on the stream socket), and count the RTP sequence on from the
+// last packet sent, so the headphones see no gap
+- (void)restartEncoderStream {
+    if (![_encoder respondsToSelector:@selector(streamWillStart)]) return;
+    NSUInteger keep = _pendingHeadPartial ? 1 : 0;
+    NSUInteger dropped = _pending.count > keep ? _pending.count - keep : 0;
+    if (dropped) {
+        [_pending removeObjectsInRange:NSMakeRange(keep, dropped)];
+        if ([_encoder respondsToSelector:@selector(setRtpSequence:)]) _encoder.rtpSequence = (uint16_t)(_encoder.rtpSequence - dropped);
+        BBLog(@"%@ stream restarts: dropped %lu packet%@ encoded before the pause", _label, (unsigned long)dropped, dropped == 1 ? @"" : @"s");
+    }
+    _framesSincePacket = 0;
+    [_encoder streamWillStart];
 }
 
 - (void)pause {
@@ -730,6 +749,7 @@ static void *MediaThreadMain(void *context) {
             // the rest as the head of the queue and write it once the socket is writable again
             NSUInteger written = (NSUInteger)sent;
             _pending[0] = [packet subdataWithRange:NSMakeRange(written, packet.length - written)];
+            _pendingHeadPartial = YES;
             _bytes += (uint64_t)sent;
             _partialWrites++;
             _lastSendTime = elapsed;
@@ -771,6 +791,7 @@ static void *MediaThreadMain(void *context) {
         _packets++;
         _bytes += packet.length;
         [_pending removeObjectAtIndex:0];
+        _pendingHeadPartial = NO;
     }
     if (elapsed - _kbpsTime >= 1) {
         _recentKbps = (_bytes - _kbpsBytes) * 8 / (elapsed - _kbpsTime) / 1000;

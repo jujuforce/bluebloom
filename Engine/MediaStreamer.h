@@ -42,6 +42,9 @@ typedef struct {
 
 - (instancetype)initWithSocket:(L2CAPSocket *)socket rate:(double)rate source:(id<PCMSource>)source
                        encoder:(id<A2DPEncoder>)encoder label:(NSString *)label;
+// Starts streaming, or resumes it after pause; does nothing while running. An encoder with streamWillStart gets it here, with the
+// media thread stopped: packets it encoded before the pause are dropped (the rest of one already partly written still goes out
+// first) and its RTP sequence continues from the last packet sent
 - (void)start;
 // Swap encoders while streaming (same stream, only the encoding parameters change, e.g. LDAC tier, AAC bitrate): factory runs on the calling thread with the media thread held off, so the old encoder is not encoding while it runs
 // (only one SBC encoder instance can exist globally; creating a new one invalidates the old one). Packets already encoded and waiting are still sent; RTP sequence numbers and timestamps continue on. If factory returns nil nothing is swapped and this returns NO

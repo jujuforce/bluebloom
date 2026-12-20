@@ -957,8 +957,8 @@ typedef struct {
 } SuspendRun;
 
 // A tone through MediaStreamer into a HeadsetSocket, as A2DPSource streams it: about 0.3 s taken whole, then the link holds a
-// packet back as SUSPEND arrives (refused, or half taken and the rest refused), pause, the encoder's start hook when it has one
-// (beginStreaming from MediaReady), start, and about 0.1 s taken whole
+// packet back as SUSPEND arrives (refused, or half taken and the rest refused), pause, start (which runs the encoder's start
+// hook), and about 0.1 s taken whole
 static SuspendRun RunSuspendAndStart(id<A2DPEncoder> inner, uint16_t mtu, LinkMode heldBack) {
     SuspendRun run = { nil };
     int fds[2];
@@ -979,7 +979,6 @@ static SuspendRun RunSuspendAndStart(id<A2DPEncoder> inner, uint16_t mtu, LinkMo
         run.firstAfterStart = encoder.packets.count;
         run.restartOffset = socket.taken.length;
         socket.mode = LinkTakes;
-        if ([streamer.encoder respondsToSelector:@selector(streamWillStart)]) [streamer.encoder streamWillStart];
         [streamer start];
         BOOL resumed = SpinUntil(2, ^BOOL { return encoder.packets.count >= run.firstAfterStart + 8; });
         [streamer pause];
@@ -992,6 +991,16 @@ static SuspendRun RunSuspendAndStart(id<A2DPEncoder> inner, uint16_t mtu, LinkMo
     [socket close];
     close(fds[1]);
     return run;
+}
+
+static uint16_t Sequence(NSData *packet) {
+    const uint8_t *p = packet.bytes;
+    return packet.length >= 4 ? (uint16_t)(p[2] << 8 | p[3]) : 0;
+}
+
+// RTP sequence number of the first packet the headset got after the restart
+static uint16_t SequenceAfterRestart(SuspendRun run) {
+    return run.taken.length >= run.restartOffset + 4 ? Sequence([run.taken subdataWithRange:NSMakeRange(run.restartOffset, 4)]) : 0;
 }
 
 // The bytes the headset got from the restart on begin with these, in this order
@@ -1028,6 +1037,10 @@ static void TestSuspendLeftover(void) {
           ResumesWith(whole, @[whole.packets[whole.firstAfterStart]]),
           @"a whole packet held back at SUSPEND: after START the headset gets the restarted stream's first packet first (%@%@)",
           ResumeSummary(whole), whole.error ? [@", " stringByAppendingString:whole.error] : @"");
+    uint16_t lastSent = whole.firstAfterStart >= 2 ? Sequence(whole.packets[whole.firstAfterStart - 2]) : 0;
+    Check(whole.error == nil && whole.firstAfterStart >= 2 && SequenceAfterRestart(whole) == (uint16_t)(lastSent + 1),
+          @"the RTP sequence has no gap across the restart: last packet sent before the pause %u, first after START %u", lastSent,
+          SequenceAfterRestart(whole));
 
     SuspendRun partial = RunSuspendAndStart(MakeEncoder(Px7Caps(), 48000, kAdaptive, NO, 895, @"00:00:00:00:05:02", &error), 895,
                                             LinkTakesHalfOnce);
