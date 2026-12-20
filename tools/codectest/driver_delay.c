@@ -17,7 +17,7 @@ static _Atomic uint64_t ticks = 1;
 static UInt64 lastAction;
 static unsigned requests;
 static dispatch_semaphore_t forwarded;
-static enum { Hold, Reject, Immediate } response;
+static enum { Hold, Reject, Immediate, RejectOnce, RegisterDuringReset } response;
 
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "line %d: %s\n", __LINE__, #condition); exit(1); } } while (0)
 
@@ -66,6 +66,14 @@ static OSStatus Request(AudioServerPlugInHostRef host, AudioObjectID id, UInt64 
     requests++;
     UInt32 value;
     Read(device, &latency, sizeof(value), &value);
+    if (response == RejectOnce) {
+        response = Hold;
+        return kAudioHardwareUnspecifiedError;
+    }
+    if (response == RegisterDuringReset) {
+        response = Hold;
+        CHECK(Write(45, &beat, 1) == noErr);
+    }
     if (response == Reject) return kAudioHardwareUnspecifiedError;
     if (response == Immediate) Perform(action);
     if (forwarded) dispatch_semaphore_signal(forwarded);
@@ -177,6 +185,12 @@ static void Owners(void) {
     Expect(12000, 250);
 }
 
+static void WaitForRequest(void) {
+    CHECK(dispatch_semaphore_wait(forwarded, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    dispatch_release(forwarded);
+    forwarded = NULL;
+}
+
 static void Superseded(void) {
     CHECK(Write(44, &beat, 1) == noErr);
     CHECK(Write(44, &delay, 220) == noErr);
@@ -184,9 +198,7 @@ static void Superseded(void) {
     CHECK(Write(44, &delay, 87) == noErr && lastAction == action);
     forwarded = dispatch_semaphore_create(0);
     CHECK((*driver)->AbortDeviceConfigurationChange(driver, device, action, NULL) == noErr);
-    CHECK(dispatch_semaphore_wait(forwarded, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
-    dispatch_release(forwarded);
-    forwarded = NULL;
+    WaitForRequest();
     CHECK(lastAction != action);
     Expect(12000, 250);
     Perform(lastAction);
@@ -194,6 +206,70 @@ static void Superseded(void) {
     CHECK(Write(44, &delay, 220) == noErr);
     Advance(21);
     CHECK(Write(44, &beat, 1) == noErr);
+    Perform(lastAction);
+    Expect(12000, 250);
+}
+
+static void PublishDuringReset(void) {
+    response = Immediate;
+    CHECK(Write(44, &delay, 87) == noErr);
+    response = RegisterDuringReset;
+    CHECK(Write(44, &beat, 0) == noErr);
+    AudioObjectPropertyAddress devices = { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 0 };
+    AudioObjectID published;
+    CHECK(Read(plugin, &devices, sizeof(published), &published) == sizeof(published) && published == device);
+    Perform(lastAction);
+    Expect(12000, 250);
+}
+
+static void DeniedReplacement(void) {
+    response = Immediate;
+    CHECK(Write(45, &delay, 87) == noErr);
+    response = RejectOnce;
+    unsigned before = requests;
+    forwarded = dispatch_semaphore_create(0);
+    CHECK(Write(45, &delay, 220) == kAudioHardwareUnspecifiedError);
+    WaitForRequest();
+    CHECK(requests == before + 2);
+    Expect(4176, 87);
+    Perform(lastAction);
+    Expect(12000, 250);
+
+    CHECK(Write(45, &delay, 220) == noErr);
+    Perform(lastAction);
+    CHECK(Write(45, &delay, 87) == noErr);
+    forwarded = dispatch_semaphore_create(0);
+    CHECK((*driver)->AbortDeviceConfigurationChange(driver, device, lastAction, NULL) == noErr);
+    WaitForRequest();
+    Expect(10560, 220);
+    UInt64 reset = lastAction;
+    CHECK(Write(46, &beat, 1) == noErr);
+    CHECK(Write(46, &delay, 120) == noErr && lastAction == reset);
+    Perform(reset);
+    Expect(5760, 120);
+
+    CHECK(Write(46, &delay, 0) == noErr);
+    forwarded = dispatch_semaphore_create(0);
+    CHECK((*driver)->AbortDeviceConfigurationChange(driver, device, lastAction, NULL) == noErr);
+    WaitForRequest();
+    Expect(5760, 120);
+    UInt64 release = lastAction;
+    CHECK(Write(46, &beat, 1) == noErr && lastAction == release);
+    Perform(release);
+    Expect(12000, 250);
+
+    CHECK(Write(46, &delay, 87) == noErr);
+    Perform(lastAction);
+    CHECK(Write(46, &delay, 220) == noErr);
+    forwarded = dispatch_semaphore_create(0);
+    CHECK((*driver)->AbortDeviceConfigurationChange(driver, device, lastAction, NULL) == noErr);
+    WaitForRequest();
+    CHECK((*driver)->AbortDeviceConfigurationChange(driver, device, lastAction, NULL) == noErr);
+    before = requests;
+    for (int i = 0; i < 100; i++) CHECK(Write(46, &beat, 1) == noErr);
+    CHECK(requests == before);
+    Expect(4176, 87);
+    CHECK(Write(47, &beat, 1) == noErr && requests == before + 1);
     Perform(lastAction);
     Expect(12000, 250);
 }
@@ -206,6 +282,8 @@ int main(void) {
     HostDecisions();
     Owners();
     Superseded();
+    PublishDuringReset();
+    DeniedReplacement();
     printf("driver delay checks passed, %u requests\n", requests);
     return 0;
 }

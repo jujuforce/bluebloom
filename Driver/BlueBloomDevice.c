@@ -127,11 +127,48 @@ typedef struct {
 } OutputLatency;
 
 static const OutputLatency kDefaultLatency = { 0, kBBDefaultOutputLatencyMs };
-static OutputLatency gAppliedLatency = { 0, kBBDefaultOutputLatencyMs };
-static OutputLatency gDesiredLatency = { 0, kBBDefaultOutputLatencyMs };
-static UInt64 gNextLatencyAction = kSampleRateCount;
-static UInt64 gPendingLatencyAction;
-static Boolean gLatencySuperseded;
+
+typedef struct {
+    int appliedMs;
+    OutputLatency target;
+    UInt64 nextAction;
+    UInt64 pending;
+    Boolean superseded;
+    Boolean fallback;
+} LatencyState;
+
+static LatencyState gLatency = {
+    .appliedMs = kBBDefaultOutputLatencyMs,
+    .target = { 0, kBBDefaultOutputLatencyMs },
+    .nextAction = kSampleRateCount,
+};
+
+static UInt64 StageLatency(LatencyState *state, OutputLatency target, Boolean fallback) {
+    if (state->pending) {
+        if (state->target.owner != target.owner || state->target.milliseconds != target.milliseconds) {
+            state->superseded = true;
+        }
+        state->target = target;
+        return 0;
+    }
+    state->target = target;
+    if (target.milliseconds == state->appliedMs) return 0;
+    state->superseded = false;
+    state->fallback = fallback;
+    state->pending = state->nextAction++;
+    return state->pending;
+}
+
+static UInt64 ResolveLatency(LatencyState *state, Boolean perform) {
+    state->pending = 0;
+    if (perform) {
+        state->appliedMs = state->target.milliseconds;
+        return 0;
+    }
+    if (state->superseded) return StageLatency(state, state->target, false);
+    if (state->fallback) return 0;
+    return StageLatency(state, kDefaultLatency, true);
+}
 
 static Boolean ActiveClientLocked(pid_t pid, UInt64 now) {
     if (pid <= 0) return false;
@@ -141,54 +178,33 @@ static Boolean ActiveClientLocked(pid_t pid, UInt64 now) {
     return false;
 }
 
-static UInt64 StageLatencyLocked(OutputLatency target) {
-    if (gPendingLatencyAction) {
-        if (gDesiredLatency.owner != target.owner || gDesiredLatency.milliseconds != target.milliseconds) {
-            gLatencySuperseded = true;
-        }
-        gDesiredLatency = target;
-        return 0;
+static UInt64 ReleaseExpiredLatencyLocked(UInt64 now, Boolean newClient) {
+    pid_t owner = gLatency.target.owner;
+    if ((owner && !ActiveClientLocked(owner, now)) || (newClient && !owner && gLatency.appliedMs != kBBDefaultOutputLatencyMs)) {
+        return StageLatency(&gLatency, kDefaultLatency, false);
     }
-    gDesiredLatency = target;
-    if (target.milliseconds == gAppliedLatency.milliseconds) {
-        gAppliedLatency.owner = target.owner;
-        return 0;
-    }
-    gLatencySuperseded = false;
-    gPendingLatencyAction = gNextLatencyAction++;
-    return gPendingLatencyAction;
+    return 0;
 }
 
 static OSStatus SubmitLatency(UInt64 action);
 
-static void SubmitSupersedingLatency(void *context) {
+static void SubmitNextLatency(void *context) {
     SubmitLatency((uintptr_t)context);
 }
 
 static OSStatus FinishLatency(UInt64 action, Boolean perform) {
     pthread_mutex_lock(&gClientMutex);
-    if (!action || action != gPendingLatencyAction) {
+    if (!action || action != gLatency.pending) {
         pthread_mutex_unlock(&gClientMutex);
         return kAudioHardwareBadDeviceError;
     }
-    gPendingLatencyAction = 0;
-    UInt64 now = mach_absolute_time();
-    if (gDesiredLatency.owner && !ActiveClientLocked(gDesiredLatency.owner, now)) {
-        gDesiredLatency = kDefaultLatency;
-        gLatencySuperseded = true;
-    }
-    Boolean changed = perform && gDesiredLatency.milliseconds != gAppliedLatency.milliseconds;
-    UInt64 next = 0;
-    if (perform) {
-        gAppliedLatency = gDesiredLatency;
-    } else if (gLatencySuperseded) {
-        next = StageLatencyLocked(gDesiredLatency);
-    } else {
-        gDesiredLatency = ActiveClientLocked(gAppliedLatency.owner, now) ? gAppliedLatency : kDefaultLatency;
-    }
+    ReleaseExpiredLatencyLocked(mach_absolute_time(), false);
+    int previousMs = gLatency.appliedMs;
+    UInt64 next = ResolveLatency(&gLatency, perform);
+    Boolean changed = gLatency.appliedMs != previousMs;
     pthread_mutex_unlock(&gClientMutex);
     if (changed) NotifyChanged(kObjectID_PlugIn, kBBPropertyOutputLatencyMs, kAudioObjectPropertyScopeGlobal);
-    if (next) dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), (void *)(uintptr_t)next, SubmitSupersedingLatency);
+    if (next) dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), (void *)(uintptr_t)next, SubmitNextLatency);
     return noErr;
 }
 
@@ -206,25 +222,18 @@ static OSStatus RequestLatency(pid_t pid, CFNumberRef number) {
         return kAudioHardwareIllegalOperationError;
     }
     pthread_mutex_lock(&gClientMutex);
-    if (!ActiveClientLocked(pid, mach_absolute_time()) || (!ms && gDesiredLatency.owner && pid != gDesiredLatency.owner)) {
+    if (!ActiveClientLocked(pid, mach_absolute_time()) || (!ms && gLatency.target.owner && pid != gLatency.target.owner)) {
         pthread_mutex_unlock(&gClientMutex);
         return kAudioHardwareIllegalOperationError;
     }
-    UInt64 action = StageLatencyLocked(ms ? (OutputLatency){ pid, (int)ms } : kDefaultLatency);
+    UInt64 action = StageLatency(&gLatency, ms ? (OutputLatency){ pid, (int)ms } : kDefaultLatency, false);
     pthread_mutex_unlock(&gClientMutex);
     return SubmitLatency(action);
 }
 
-static UInt64 ReleaseExpiredLatencyLocked(UInt64 now, Boolean newClient) {
-    if ((gDesiredLatency.owner && !ActiveClientLocked(gDesiredLatency.owner, now)) ||
-        (newClient && !gDesiredLatency.owner && gAppliedLatency.milliseconds != kBBDefaultOutputLatencyMs)) {
-        return StageLatencyLocked(kDefaultLatency);
-    }
-    return 0;
-}
-
-static void SetPublished(Boolean published) {
-    if (atomic_exchange(&gPublished, published) == published) return;
+static void NotifyClientChanges(UInt64 action, Boolean publicationChanged) {
+    SubmitLatency(action);
+    if (!publicationChanged) return;
     NotifyChanged(kObjectID_PlugIn, kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal);
     NotifyChanged(kObjectID_PlugIn, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal);
 }
@@ -267,6 +276,11 @@ static Boolean ShouldPublishLocked(UInt64 now) {
     return false;
 }
 
+static Boolean UpdatePublicationLocked(UInt64 now) {
+    Boolean publish = ShouldPublishLocked(now);
+    return atomic_exchange(&gPublished, publish) != publish;
+}
+
 static void ClientBeat(pid_t pid, Boolean alive) {
     if (pid <= 0) pid = -1;  // the host did not say who it is: all such clients share one slot
     pthread_mutex_lock(&gClientMutex);
@@ -294,11 +308,10 @@ static void ClientBeat(pid_t pid, Boolean alive) {
         // A goodbye: the client paused what it played and moved the output away first
         gClientPIDs[slot] = 0;
     }
-    Boolean publish = ShouldPublishLocked(now);
+    Boolean publicationChanged = UpdatePublicationLocked(now);
     if (!action) action = ReleaseExpiredLatencyLocked(now, false);
     pthread_mutex_unlock(&gClientMutex);
-    SubmitLatency(action);
-    SetPublished(publish);
+    NotifyClientChanges(action, publicationChanged);
 }
 
 // Whether this client process has recently sent a presence beat (see kBBPropertyClientAlive)
@@ -312,11 +325,10 @@ static Boolean IsActiveClient(pid_t pid) {
 static void CheckClients(void *context) {
     pthread_mutex_lock(&gClientMutex);
     UInt64 now = mach_absolute_time();
-    Boolean publish = ShouldPublishLocked(now);
+    Boolean publicationChanged = UpdatePublicationLocked(now);
     UInt64 action = ReleaseExpiredLatencyLocked(now, false);
     pthread_mutex_unlock(&gClientMutex);
-    SubmitLatency(action);
-    SetPublished(publish);
+    NotifyClientChanges(action, publicationChanged);
 }
 
 static void StartClientWatch(void) {
@@ -720,7 +732,7 @@ static OSStatus GetPlugInProperty(const AudioObjectPropertyAddress *address, UIn
         case kBBPropertyOutputLatencyMs: {
             CHECK_SIZE(CFPropertyListRef);
             pthread_mutex_lock(&gClientMutex);
-            int ms = gAppliedLatency.milliseconds;
+            int ms = gLatency.appliedMs;
             pthread_mutex_unlock(&gClientMutex);
             *(CFPropertyListRef *)outData = CFNumberCreate(NULL, kCFNumberIntType, &ms);
             *outDataSize = sizeof(CFPropertyListRef);
@@ -855,7 +867,7 @@ static OSStatus GetDeviceProperty(const AudioObjectPropertyAddress *address, UIn
             pthread_mutex_lock(&gClientMutex);
             pthread_mutex_lock(&gStateMutex);
             *(UInt32 *)outData = address->mScope == kAudioObjectPropertyScopeOutput ?
-                (UInt32)lround(gSampleRate * gAppliedLatency.milliseconds / 1000) : 0;
+                (UInt32)lround(gSampleRate * gLatency.appliedMs / 1000) : 0;
             pthread_mutex_unlock(&gStateMutex);
             pthread_mutex_unlock(&gClientMutex);
             *outDataSize = sizeof(UInt32);

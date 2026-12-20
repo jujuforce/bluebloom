@@ -209,6 +209,44 @@ typedef void (^ReplyBlock)(uint8_t messageType, const uint8_t *payload, size_t l
 @implementation CodecChoice
 @end
 
+typedef struct {
+    A2DPOutputDelay profile;
+    double previousHeadsetMs;
+    double headsetMs;
+    uint8_t label;
+    BOOL hasCandidate;
+    BOOL confirmed;
+} DelayEvidence;
+
+static DelayEvidence NewDelayEvidence(A2DPOutputDelay profile, double previousHeadsetMs) {
+    return (DelayEvidence){
+        .profile = profile,
+        .previousHeadsetMs = previousHeadsetMs,
+        .headsetMs = profile.calibratedHeadsetMs,
+    };
+}
+
+static int ConfirmOutputDelay(DelayEvidence *evidence, double milliseconds, uint8_t label) {
+    if (!evidence->profile.senderMs || evidence->confirmed) return 0;
+    int calibration = evidence->profile.calibratedHeadsetMs;
+    if (milliseconds < 20 || milliseconds > 500 || (calibration && fabs(milliseconds - calibration) > 30) ||
+        fabs(milliseconds - evidence->previousHeadsetMs) <= 2) {
+        evidence->hasCandidate = NO;
+        return 0;
+    }
+    if (!evidence->hasCandidate || fabs(milliseconds - evidence->headsetMs) > 2) {
+        evidence->headsetMs = milliseconds;
+        evidence->label = label;
+        evidence->hasCandidate = YES;
+        return 0;
+    }
+    if (label == evidence->label) return 0;
+    evidence->confirmed = YES;
+    evidence->headsetMs = (milliseconds + evidence->headsetMs) / 2;
+    int stable = (int)lround(evidence->headsetMs);
+    return abs(stable - calibration) >= 5 ? stable + evidence->profile.senderMs : 0;
+}
+
 @interface A2DPSource () <IOBluetoothDevicePairDelegate>
 @end
 
@@ -304,12 +342,8 @@ typedef void (^ReplyBlock)(uint8_t messageType, const uint8_t *payload, size_t l
     SinkEndpoint *_chosen;          // Currently configured endpoint
     BOOL _configuredDelayReporting; // The SET_CONFIGURATION for _configuration carried the Delay Reporting category
     CodecConfiguration *_delayConfiguration;
-    A2DPOutputDelay _outputDelay;
+    DelayEvidence _delayEvidence;
     int _requestedLatencyMs;
-    int _previousProfileDelayMs;
-    double _candidateDelayMs;
-    uint8_t _candidateLabel;
-    BOOL _confirmedDelay;
     A2DPCodec *_codec;
     NSMutableDictionary<CodecID, NSNumber *> *_failedCodecs;  // Codecs that failed in this session → CodecFallbackReason
     NSMutableSet<NSNumber *> *_unsettableRates;               // Virtual device sample rates tried but not settable (old driver, or the write was refused)
@@ -1534,7 +1568,10 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
             if (length == 3 && payload[0] == kLocalSeid << 2 && _configuration && !_stopping) {
                 _headsetDelayMs = (payload[1] << 8 | payload[2]) / 10.0;
                 BBLog(@"  Headphones report playback delay %.1f ms", _headsetDelayMs);
-                [self considerHeadsetDelay:_headsetDelayMs label:label];
+                if (_state == SourceStateStreaming) {
+                    int latency = ConfirmOutputDelay(&_delayEvidence, _headsetDelayMs, label);
+                    if (latency) [self requestLatency:latency];
+                }
             }
             [self respond:signal label:label messageType:kMsgAccept payload:NULL length:0];
             break;
@@ -2176,40 +2213,22 @@ static const double kQuietPollInterval = 0.02;
     if ([VirtualDeviceKeepAlive requestOutputLatencyMs:milliseconds]) {
         _requestedLatencyMs = milliseconds;
         BBLog(@"Requested virtual output latency %d ms", milliseconds ?: kBBDefaultOutputLatencyMs);
+    } else {
+        _requestedLatencyMs = 0;
     }
 }
 
 - (void)updateOutputDelay {
     if (_stopping || _delayConfiguration == _configuration) return;
-    _previousProfileDelayMs = _delayConfiguration && _requestedLatencyMs ? _requestedLatencyMs - _outputDelay.senderMs : 0;
+    double previousHeadsetMs = _delayConfiguration ? _delayEvidence.headsetMs : 0;
     if (_delayConfiguration) _headsetDelayMs = 0;
     _delayConfiguration = _configuration;
-    _candidateDelayMs = 0;
-    _confirmedDelay = NO;
-    _outputDelay = (A2DPOutputDelay){0};
+    A2DPOutputDelay profile = {0};
     if (_useVirtualDevice && _configuredDelayReporting) {
-        _outputDelay = [_codec outputDelayForConfiguration:_configuration deviceID:DeviceID(DeviceIDRecord(_device))];
+        profile = [_codec outputDelayForConfiguration:_configuration deviceID:DeviceID(DeviceIDRecord(_device))];
     }
-    [self requestLatency:_outputDelay.calibratedHeadsetMs ? _outputDelay.calibratedHeadsetMs + _outputDelay.senderMs : kBBReleaseOutputLatency];
-}
-
-- (void)considerHeadsetDelay:(double)milliseconds label:(uint8_t)label {
-    if (_state != SourceStateStreaming || !_outputDelay.senderMs || _confirmedDelay) return;
-    int calibration = _outputDelay.calibratedHeadsetMs;
-    if (milliseconds < 20 || milliseconds > 500 || (calibration && fabs(milliseconds - calibration) > 30) ||
-        fabs(milliseconds - _previousProfileDelayMs) <= 2) {
-        _candidateDelayMs = 0;
-        return;
-    }
-    if (fabs(milliseconds - _candidateDelayMs) > 2) {
-        _candidateDelayMs = milliseconds;
-        _candidateLabel = label;
-        return;
-    }
-    if (label == _candidateLabel) return;
-    _confirmedDelay = YES;
-    int stable = (int)lround((milliseconds + _candidateDelayMs) / 2);
-    if (abs(stable - calibration) >= 5) [self requestLatency:stable + _outputDelay.senderMs];
+    _delayEvidence = NewDelayEvidence(profile, previousHeadsetMs);
+    [self requestLatency:profile.calibratedHeadsetMs ? profile.calibratedHeadsetMs + profile.senderMs : kBBReleaseOutputLatency];
 }
 
 - (void)updateCaptureTiming {
@@ -2220,7 +2239,7 @@ static const double kQuietPollInterval = 0.02;
 - (void)beginStreaming {
     _state = SourceStateStreaming;
     _streamedOnce = YES;
-    _candidateDelayMs = 0;
+    _delayEvidence.hasCandidate = NO;
     [self updateCaptureTiming];
     if (!_streamer) {
         id<PCMSource> source = nil;

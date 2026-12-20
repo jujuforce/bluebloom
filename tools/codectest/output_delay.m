@@ -8,6 +8,7 @@
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "line %d: %s\n", __LINE__, #condition); exit(1); } } while (0)
 
 static BOOL legacy;
+static BOOL denyNext;
 static unsigned lookups;
 static NSMutableArray<NSNumber *> *writes;
 static CodecConfiguration *ll, *hq;
@@ -35,6 +36,10 @@ OSStatus AudioObjectSetPropertyData(AudioObjectID object, const AudioObjectPrope
     CFNumberRef value = *(CFNumberRef *)data;
     CHECK(CFGetTypeID(value) == CFNumberGetTypeID());
     [writes addObject:(__bridge NSNumber *)value];
+    if (denyNext) {
+        denyNext = NO;
+        return kAudioHardwareUnspecifiedError;
+    }
     return noErr;
 }
 
@@ -228,6 +233,38 @@ static void Calibrated(Device *device) {
     [session stopWithReason:@"done" exitCode:0];
 }
 
+static void PreviousProfile(BOOL denied) {
+    Session *session = Configure([Device new], ll, YES, YES);
+    [session beginStreaming];
+    [session report:1100];
+    if (denied) {
+        denyNext = YES;
+        [session report:1100];
+        CHECK([writes isEqual:@[@117]]);
+    }
+    CHECK([session swapEncoderFor:hq reason:@"profile change during playback"]);
+    NSUInteger before = writes.count;
+    [session report:1100];
+    [session report:1100];
+    CHECK(writes.count == before);
+    [session report:1500];
+    [session report:1500];
+    CHECK(writes.count == before + 1 && writes.lastObject.intValue == 170);
+    [session stopWithReason:@"done" exitCode:0];
+}
+
+static void DeniedSwitch(Device *device) {
+    Session *session = Configure(device, ll, YES, YES);
+    [session beginStreaming];
+    denyNext = YES;
+    CHECK([session swapEncoderFor:hq reason:@"host refusal"]);
+    CHECK([session swapEncoderFor:ll reason:@"back to LL"]);
+    CHECK(([writes isEqual:@[@87, @220, @87]]));
+    denyNext = YES;
+    [session stopWithReason:@"done" exitCode:0];
+    CHECK(!denyNext && writes.count == 4 && writes.lastObject.intValue == 0);
+}
+
 static void Fallback(Device *known, CodecConfiguration *configuration, BOOL virtual, BOOL negotiated) {
     Session *session = Configure(known, configuration, virtual, negotiated);
     [session beginStreaming];
@@ -253,6 +290,8 @@ int main(void) {
         Device *known = Identity(1, 0x19B5, 0x0030);
         Known(known);
         Calibrated(known);
+        PreviousProfile(YES);
+        PreviousProfile(NO);
         Reported(Identity(2, 0x19B5, 0x0030));
         Reported(Identity(1, 0x19B5, 0x0031));
         Reported(Identity(1, 0x119B5, 0x0030));
@@ -260,6 +299,7 @@ int main(void) {
         Fallback(known, ll, NO, YES);
         Fallback(known, ll, YES, NO);
         A2DPCodec *sbc = [A2DPCodec codecWithID:CodecIDSBC];
+        DeniedSwitch(known);
         Fallback(known, [sbc configurationForCapability:sbc.fullCapabilityElement sampleRate:48000 options:options], YES, YES);
         NSMutableData *r2 = [adaptive.fullCapabilityElement mutableCopy];
         ((uint8_t *)r2.mutableBytes)[8] = 0xD1;
