@@ -124,7 +124,7 @@ A2DPIdleStep A2DPIdleStepFor(BOOL streaming, BOOL resumable, double quietSeconds
 // In virtual device mode the session sets the virtual device's nominal sample rate to the closest value supported by the chosen codec
 @property (nonatomic) double desiredSampleRate;
 // Seconds the capture source may stay silent before the stream is suspended (SUSPEND), freeing the air interface and saving
-// headphone battery; 0 never suspends for silence. Defaults to A2DPDefaultIdleSuspendSeconds and applies at the next idle check
+// headphone battery. 0 never suspends for silence. Defaults to A2DPDefaultIdleSuspendSeconds and applies at the next idle check
 // (every 200 ms), also while streaming. A SUSPEND sent by the headphones is handled the same whatever the value
 @property (nonatomic) double idleSuspendSeconds;
 

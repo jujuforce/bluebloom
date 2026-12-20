@@ -297,7 +297,7 @@ struct AudioPane: View {
                     Text("The Mac volume controls the headphone amplifier (absolute volume) instead of attenuating the signal.")
                 }
                 Picker(selection: Binding(get: { settings.idleSuspendSeconds }, set: { settings.idleSuspendSeconds = $0; model.applyIdleSuspend() })) {
-                    Text("After 4 seconds").tag(4.0)
+                    Text("After 4 seconds").tag(A2DPDefaultIdleSuspendSeconds)
                     Text("After 30 seconds").tag(30.0)
                     Text("After 5 minutes").tag(300.0)
                     Text("Never").tag(0.0)

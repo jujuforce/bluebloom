@@ -38,7 +38,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)updateOptions:(CodecOptions *)options NS_SWIFT_NAME(updateOptions(_:));
 // Desired sample rate (the source track's sample rate or a value fixed by the user); 0 means unspecified
 @property (nonatomic) double desiredSampleRate;
-// Seconds of silence before the stream is suspended, 0 for never (see A2DPSource.idleSuspendSeconds); applies to the current session at once
+// Seconds of silence before the stream is suspended, 0 for never (see A2DPSource.idleSuspendSeconds), applied to the current session at once
 @property (nonatomic) double idleSuspendSeconds;
 
 // Information about the current session (see the A2DPSource properties of the same names)

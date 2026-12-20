@@ -110,7 +110,8 @@ static const double kConfigureAfterLinkSeconds = 1.8;
 // connection (retrying every 10 s, for minutes). Keep grabbing the AVRCP channel while waiting to configure
 static const double kAvrcpSetupWindow = kConfigureAfterLinkSeconds;
 // SUSPEND after the capture source has been silent this long by default (A2DPSource.idleSuspendSeconds), freeing the air
-// interface; START again when there is sound (the headphones buffer about 220ms; the first bit is covered by the capture ring buffer)
+// interface. START again when there is sound. The sound captured before START is dropped (SystemAudioSource dropBacklog), so
+// the start of that sound is not played
 const double A2DPDefaultIdleSuspendSeconds = 4;
 NSString *const VirtualDeviceUID = @kBBDeviceUID;
 // Maximum number of close-and-reopen attempts after the media channel is refused
@@ -2435,7 +2436,7 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
         BOOL resumable = _state == SourceStateMediaReady && (_idleSuspended || (_remoteSuspended && _remoteSuspendSawSilence));
         switch (A2DPIdleStepFor(streaming, resumable, quiet, BBTicksToSeconds(now - _suspendedTicks), _idleSuspendSeconds)) {
             case A2DPIdleStepSuspend:
-                [self suspendStreamWithReason:[NSString stringWithFormat:@"Silent for %.0f s", _idleSuspendSeconds]];
+                [self suspendStreamWithReason:[NSString stringWithFormat:@"Silent for %g s", _idleSuspendSeconds]];
                 break;
             case A2DPIdleStepResume:
                 [self resumeStreamFromSuspend];
@@ -2490,7 +2491,7 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
 - (void)setIdleSuspendSeconds:(double)seconds {
     if (seconds == _idleSuspendSeconds) return;
     _idleSuspendSeconds = seconds;
-    if (seconds > 0) BBLog(@"Suspending the stream after %.0f s of silence", seconds);
+    if (seconds > 0) BBLog(@"Suspending the stream after %g s of silence", seconds);
     else BBLog(@"Not suspending the stream for silence");
 }
 

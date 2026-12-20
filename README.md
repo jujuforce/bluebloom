@@ -25,7 +25,7 @@ Blue Bloom is a menu bar app that streams your Mac's audio to Bluetooth headphon
 - **Sample rate that follows your music**: while Apple Music plays, Blue Bloom aims for the track's sample rate (within what the codec supports); otherwise it follows the output device. When a player sets the device to a rate the codec doesn't take (Roon in exclusive mode playing a 96 kHz album into aptX headphones, say), Blue Bloom converts it to the nearest rate the codec does take.
 - **Volume and buttons**: the Mac volume drives the headphones' own amplifier (AVRCP absolute volume), and the headphones' play, pause and skip buttons control the Mac.
 - **Battery level** of the headphones in the menu.
-- **Pause when silent**: after 4 seconds of silence Blue Bloom pauses the Bluetooth stream to save headphone battery. **Settings › Audio › Pause Bluetooth when silent** waits 30 seconds, 5 minutes or never instead, so the start of sound after a quiet moment, as in a call, isn't cut off.
+- **Pause when silent**: after 4 seconds of silence Blue Bloom pauses the Bluetooth stream to save headphone battery. **Settings › Audio › Pause Bluetooth when silent** can wait 30 seconds or 5 minutes instead, or never pause, so the start of sound after a quiet moment, as in a call, isn't cut off.
 - **Automatic mode**: Blue Bloom takes over only when the headphones support a better codec than macOS (LDAC or aptX). Otherwise macOS keeps them.
 - **Update checks**: optionally checks GitHub Releases once a day (can be turned off in **Settings › General**, or triggered manually from **Settings › About**).
 - Available in English, Simplified Chinese, Traditional Chinese, Japanese, Korean, German, French and Spanish.

@@ -54,7 +54,7 @@ static void TestResume(void) {
         Check(A2DPIdleStepFor(NO, YES, 0.2, 0.8, limit) == A2DPIdleStepNone, @"%g s: not within 1 s of the SUSPEND", limit);
         Check(A2DPIdleStepFor(NO, YES, 0.6, 10, limit) == A2DPIdleStepNone, @"%g s: not while it stays silent", limit);
         Check(A2DPIdleStepFor(NO, NO, 0.2, 10, limit) == A2DPIdleStepNone,
-              @"%g s: not after a SUSPEND from the headphones that saw no silence", limit);
+              @"%g s: not when the stream is not resumable", limit);
     }
 }
 
