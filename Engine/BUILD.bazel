@@ -21,6 +21,7 @@ objc_library(
         "//Driver:protocol",
         "//third_party/libldac:ldac",
         "//third_party/sbc",
+        "//third_party/aptx-adaptive:encoder",
         "//third_party/libfreeaptx:freeaptx",
     ],
 )
