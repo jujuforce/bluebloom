@@ -253,16 +253,47 @@ static void PreviousProfile(BOOL denied) {
     [session stopWithReason:@"done" exitCode:0];
 }
 
-static void DeniedSwitch(Device *device) {
+static Session *DeniedSwitch(Device *device) {
     Session *session = Configure(device, ll, YES, YES);
     [session beginStreaming];
     denyNext = YES;
     CHECK([session swapEncoderFor:hq reason:@"host refusal"]);
+    CHECK(!denyNext && ([writes isEqual:@[@87, @220]]));
+    return session;
+}
+
+static void FailedRequests(Device *device, CodecConfiguration *unsupported) {
+    denyNext = YES;
+    Session *session = Configure(device, ll, YES, YES);
+    [session beginStreaming];
+    [session stopWithReason:@"no claim" exitCode:0];
+    CHECK(!denyNext && [writes isEqual:@[@87]]);
+
+    session = DeniedSwitch(device);
     CHECK([session swapEncoderFor:ll reason:@"back to LL"]);
     CHECK(([writes isEqual:@[@87, @220, @87]]));
     denyNext = YES;
     [session stopWithReason:@"done" exitCode:0];
     CHECK(!denyNext && writes.count == 4 && writes.lastObject.intValue == 0);
+
+    session = DeniedSwitch(device);
+    [session stopWithReason:@"stop after refusal" exitCode:0];
+    CHECK(([writes isEqual:@[@87, @220, @0]]));
+
+    Endpoint *endpoint = [Endpoint new];
+    endpoint.seid = 8;
+    endpoint.codec = [A2DPCodec codecWithID:unsupported.codec];
+    endpoint.delayReporting = YES;
+    for (int refuseRelease = 0; refuseRelease <= 1; refuseRelease++) {
+        session = DeniedSwitch(device);
+        denyNext = refuseRelease;
+        [session sendConfiguration:unsupported endpoint:endpoint];
+        CHECK(!denyNext && ([writes isEqual:@[@87, @220, @0]]));
+        [session beginStreaming];
+        CHECK(writes.count == 3);
+        [session stopWithReason:@"stop after SBC" exitCode:0];
+        CHECK(writes.count == 3 + refuseRelease && writes.lastObject.intValue == 0);
+    }
 }
 
 static void Fallback(Device *known, CodecConfiguration *configuration, BOOL virtual, BOOL negotiated) {
@@ -299,8 +330,9 @@ int main(void) {
         Fallback(known, ll, NO, YES);
         Fallback(known, ll, YES, NO);
         A2DPCodec *sbc = [A2DPCodec codecWithID:CodecIDSBC];
-        DeniedSwitch(known);
-        Fallback(known, [sbc configurationForCapability:sbc.fullCapabilityElement sampleRate:48000 options:options], YES, YES);
+        CodecConfiguration *unsupported = [sbc configurationForCapability:sbc.fullCapabilityElement sampleRate:48000 options:options];
+        FailedRequests(known, unsupported);
+        Fallback(known, unsupported, YES, YES);
         NSMutableData *r2 = [adaptive.fullCapabilityElement mutableCopy];
         ((uint8_t *)r2.mutableBytes)[8] = 0xD1;
         ((uint8_t *)r2.mutableBytes)[17] = 1;

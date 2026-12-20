@@ -18,6 +18,7 @@
 #include "VirtualDeviceProtocol.h"
 
 static const uint8_t kLocalSeid = 1;
+static const int kUnknownLatencyClaim = -1;
 static const double kRequestTimeout = 5;
 // When the media channel is stalled (baseband flow-off / DSP deadlock), our Classic L2CAP queue has non-flushable TX packets
 // ahead of ABORT, so ABORT either gets answered right away or never leaves the controller: fail fast and force a fresh link
@@ -2213,8 +2214,8 @@ static const double kQuietPollInterval = 0.02;
     if ([VirtualDeviceKeepAlive requestOutputLatencyMs:milliseconds]) {
         _requestedLatencyMs = milliseconds;
         BBLog(@"Requested virtual output latency %d ms", milliseconds ?: kBBDefaultOutputLatencyMs);
-    } else {
-        _requestedLatencyMs = 0;
+    } else if (_requestedLatencyMs != kBBReleaseOutputLatency) {
+        _requestedLatencyMs = kUnknownLatencyClaim;
     }
 }
 
