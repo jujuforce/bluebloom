@@ -1,0 +1,83 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+# License and version notes: third_party_notices in App/BUILD.bazel uses these to generate the ThirdPartyNotices.txt shipped with the app
+exports_files([
+    "LEGAL.md",
+    "LICENSE",
+    "VERSION",
+])
+
+ENCODER_SRCS = glob(["native/clean/src/*.c"]) + ["native/clean/src/clean_internal.h"]
+
+ENCODER_HDRS = [
+    "native/clean/include/aptx_clean.h",
+    "native/clean/include/clean_tables.h",
+    "native/include/safec.h",
+]
+
+ENCODER_INCLUDES = [
+    "native/clean/include",
+    "native/include",
+]
+
+# Upstream's headers mix _Nullable with unannotated pointers, which Safe C reads as non-null (see safec.h).
+ENCODER_COPTS = [
+    "-std=c11",
+    "-O2",
+    "-D_GNU_SOURCE",
+    "-Wno-nullability-completeness",
+]
+
+# aptx-adaptive-linux native/clean (AKS-Logic, MIT, see LICENSE, LEGAL.md, VERSION): aptX Adaptive encoder, R1 and R2.
+# Engine uses #include "aptx_clean.h".
+cc_library(
+    name = "encoder",
+    srcs = ENCODER_SRCS,
+    hdrs = ENCODER_HDRS,
+    copts = ENCODER_COPTS,
+    includes = ENCODER_INCLUDES,
+    visibility = ["//visibility:public"],
+)
+
+# Upstream's parity harness against the reference vectors in tests/vectors: prints PASS or FAIL per group.
+cc_test(
+    name = "parity",
+    srcs = ["native/clean/tests/parity.c"],
+    args = [package_name() + "/tests/vectors"],
+    copts = ENCODER_COPTS,
+    data = glob(["tests/vectors/**"]),
+    deps = [":encoder"],
+)
+
+# The same encoder sources with the malloc family renamed to the counters in no_alloc.c. Apple's linker has no --wrap,
+# so the renames replace upstream's -Wl,--wrap build. They apply to these objects only: no_alloc.c's counters call
+# the real allocator through the __real_ names mapped back below.
+cc_library(
+    name = "encoder_counted",
+    testonly = True,
+    srcs = ENCODER_SRCS,
+    hdrs = ENCODER_HDRS,
+    copts = ENCODER_COPTS + [
+        "-Dmalloc=__wrap_malloc",
+        "-Dcalloc=__wrap_calloc",
+        "-Drealloc=__wrap_realloc",
+        "-Dfree=__wrap_free",
+    ],
+    includes = ENCODER_INCLUDES,
+    linkstatic = True,
+)
+
+# Upstream's allocation audit: construction may allocate, the steady-state encoder and stream loops must not.
+cc_test(
+    name = "no_alloc",
+    srcs = ["native/clean/tests/no_alloc.c"],
+    copts = ENCODER_COPTS + [
+        "-D__real_malloc=malloc",
+        "-D__real_calloc=calloc",
+        "-D__real_realloc=realloc",
+        "-D__real_free=free",
+    ],
+    linkstatic = True,
+    deps = [":encoder_counted"],
+)
