@@ -272,5 +272,11 @@
   "Experiments": "実験的機能",
   "For investigating dropouts; none of these is proven to prevent them. Change one switch at a time to compare. Hide keeps the switches as they are; Option-click the version in About to show this again.": "音切れの調査用です。音切れを防ぐ効果が確認されたものはありません。比較するときは一度に 1 つだけ変更してください。隠してもスイッチの状態は変わりません。再表示するには「情報」のバージョンを Option キーを押しながらクリックします。",
   "Experiments are now in Settings › Advanced": "実験的機能を「設定 › 詳細」に表示しました",
-  "Experiments are hidden": "実験的機能を隠しました"
+  "Experiments are hidden": "実験的機能を隠しました",
+  "Pause Bluetooth when silent": "無音時に Bluetooth を一時停止",
+  "After 4 seconds": "4 秒後",
+  "After 30 seconds": "30 秒後",
+  "After 5 minutes": "5 分後",
+  "Never": "しない",
+  "Pausing saves headphone battery. A longer wait keeps the start of sound from being cut off after a quiet moment, such as in a call.": "一時停止するとヘッドフォンのバッテリーを節約できます。待ち時間を長くすると、通話中など少し無音が続いたあとでも音の出だしが欠けなくなります。"
 }

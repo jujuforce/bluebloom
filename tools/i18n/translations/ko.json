@@ -272,5 +272,11 @@
   "Experiments": "실험 기능",
   "For investigating dropouts; none of these is proven to prevent them. Change one switch at a time to compare. Hide keeps the switches as they are; Option-click the version in About to show this again.": "끊김을 조사하기 위한 것으로, 끊김을 막는 효과가 입증된 항목은 없습니다. 비교할 때는 한 번에 하나씩만 변경하세요. 가려도 스위치 상태는 그대로이며, ‘정보’의 버전을 Option 키를 누른 채 클릭하면 다시 표시됩니다.",
   "Experiments are now in Settings › Advanced": "실험 기능이 이제 ‘설정 › 고급’에 표시됩니다",
-  "Experiments are hidden": "실험 기능을 가렸습니다"
+  "Experiments are hidden": "실험 기능을 가렸습니다",
+  "Pause Bluetooth when silent": "무음일 때 Bluetooth 일시 정지",
+  "After 4 seconds": "4초 후",
+  "After 30 seconds": "30초 후",
+  "After 5 minutes": "5분 후",
+  "Never": "안 함",
+  "Pausing saves headphone battery. A longer wait keeps the start of sound from being cut off after a quiet moment, such as in a call.": "일시 정지하면 헤드폰 배터리를 아낄 수 있습니다. 대기 시간을 길게 하면 통화 중처럼 잠시 조용한 뒤에도 소리의 시작 부분이 잘리지 않습니다."
 }

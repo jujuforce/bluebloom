@@ -296,12 +296,21 @@ struct AudioPane: View {
                     Text("Sync volume with the headphones")
                     Text("The Mac volume controls the headphone amplifier (absolute volume) instead of attenuating the signal.")
                 }
+                Picker(selection: Binding(get: { settings.idleSuspendSeconds }, set: { settings.idleSuspendSeconds = $0; model.applyIdleSuspend() })) {
+                    Text("After 4 seconds").tag(4.0)
+                    Text("After 30 seconds").tag(30.0)
+                    Text("After 5 minutes").tag(300.0)
+                    Text("Never").tag(0.0)
+                } label: {
+                    Text("Pause Bluetooth when silent")
+                    Text("Pausing saves headphone battery. A longer wait keeps the start of sound from being cut off after a quiet moment, such as in a call.")
+                }
             } header: {
                 Text("Playback")
             }
         }
         .formStyle(.grouped)
-        .frame(height: 440)
+        .frame(height: 520)
     }
 }
 

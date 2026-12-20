@@ -272,5 +272,11 @@
   "Experiments": "Expériences",
   "For investigating dropouts; none of these is proven to prevent them. Change one switch at a time to compare. Hide keeps the switches as they are; Option-click the version in About to show this again.": "Pour étudier les coupures ; aucune de ces options n’a prouvé qu’elle les évite. Modifiez une seule option à la fois pour comparer. Masquer ne change pas les options ; cliquez sur la version dans À propos avec la touche Option enfoncée pour les afficher à nouveau.",
   "Experiments are now in Settings › Advanced": "Les expériences se trouvent maintenant dans Réglages › Avancé",
-  "Experiments are hidden": "Les expériences sont masquées"
+  "Experiments are hidden": "Les expériences sont masquées",
+  "Pause Bluetooth when silent": "Mettre le Bluetooth en pause en cas de silence",
+  "After 4 seconds": "Après 4 secondes",
+  "After 30 seconds": "Après 30 secondes",
+  "After 5 minutes": "Après 5 minutes",
+  "Never": "Jamais",
+  "Pausing saves headphone battery. A longer wait keeps the start of sound from being cut off after a quiet moment, such as in a call.": "La pause économise la batterie du casque. Une attente plus longue évite que le début du son soit coupé après un moment de silence, comme pendant un appel."
 }

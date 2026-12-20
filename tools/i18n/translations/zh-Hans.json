@@ -272,5 +272,11 @@
   "Experiments": "实验开关",
   "For investigating dropouts; none of these is proven to prevent them. Change one switch at a time to compare. Hide keeps the switches as they are; Option-click the version in About to show this again.": "用于排查断音，目前都没有被证实能避免断音。请一次只切换一个开关进行对比。隐藏不会改变开关状态；按住 Option 键点按“关于”中的版本号可再次显示。",
   "Experiments are now in Settings › Advanced": "实验开关已显示在“设置 › 高级”中",
-  "Experiments are hidden": "实验开关已隐藏"
+  "Experiments are hidden": "实验开关已隐藏",
+  "Pause Bluetooth when silent": "静音时暂停蓝牙",
+  "After 4 seconds": "4 秒后",
+  "After 30 seconds": "30 秒后",
+  "After 5 minutes": "5 分钟后",
+  "Never": "永不",
+  "Pausing saves headphone battery. A longer wait keeps the start of sound from being cut off after a quiet moment, such as in a call.": "暂停可节省耳机电量。等待时间更长时，安静片刻后（例如通话中）声音的开头不会被截掉。"
 }

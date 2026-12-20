@@ -18,6 +18,7 @@ enum SettingsKey {
     static let aacAdaptive = "AACAdaptive"
     static let autoSwitchOutput = "AutoSwitchOutput"
     static let volumeSync = "VolumeSync"
+    static let idleSuspendSeconds = "IdleSuspendSeconds"
     static let menuBarStyle = "MenuBarStyle"
     static let language = "Language"
     static let acceptedNotice = "AcceptedNotice"
@@ -81,6 +82,8 @@ final class AppSettings {
     var aacAdaptive: Bool { didSet { defaults.set(aacAdaptive, forKey: SettingsKey.aacAdaptive) } }
     var autoSwitchOutput: Bool { didSet { defaults.set(autoSwitchOutput, forKey: SettingsKey.autoSwitchOutput) } }
     var volumeSync: Bool { didSet { defaults.set(volumeSync, forKey: SettingsKey.volumeSync) } }
+    // Seconds of silence before the Bluetooth stream pauses (the idle SUSPEND), 0 for never
+    var idleSuspendSeconds: Double { didSet { defaults.set(idleSuspendSeconds, forKey: SettingsKey.idleSuspendSeconds) } }
     var menuBarStyle: MenuBarStyle { didSet { defaults.set(menuBarStyle.rawValue, forKey: SettingsKey.menuBarStyle) } }
     // Version of the first-run notice the user has seen and accepted (WelcomeView.noticeVersion); headphones are not taken over until the latest one is accepted
     var acceptedNotice: Int { didSet { defaults.set(acceptedNotice, forKey: SettingsKey.acceptedNotice) } }
@@ -116,6 +119,7 @@ final class AppSettings {
             SettingsKey.aacAdaptive: true,
             SettingsKey.autoSwitchOutput: true,
             SettingsKey.volumeSync: true,
+            SettingsKey.idleSuspendSeconds: A2DPDefaultIdleSuspendSeconds,
             SettingsKey.menuBarStyle: MenuBarStyle.icon.rawValue,
             SettingsKey.checkForUpdatesAutomatically: true,
         ])
@@ -143,6 +147,7 @@ final class AppSettings {
         aacAdaptive = defaults.bool(forKey: SettingsKey.aacAdaptive)
         autoSwitchOutput = defaults.bool(forKey: SettingsKey.autoSwitchOutput)
         volumeSync = defaults.bool(forKey: SettingsKey.volumeSync)
+        idleSuspendSeconds = defaults.double(forKey: SettingsKey.idleSuspendSeconds)
         menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: SettingsKey.menuBarStyle) ?? "") ?? .icon
         acceptedNotice = defaults.integer(forKey: SettingsKey.acceptedNotice)
         untestedSystemAllowed = defaults.integer(forKey: SettingsKey.untestedSystemAllowed)

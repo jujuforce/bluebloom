@@ -355,6 +355,7 @@ final class AppModel {
             MainActor.assumeIsolated { self?.codecOptions(for: address) ?? CodecOptions() }
         }
         controller.desiredSampleRate = desiredSampleRate
+        controller.idleSuspendSeconds = settings.idleSuspendSeconds
         controller.capabilitiesHandler = { [weak self] codecs in
             MainActor.assumeIsolated { self?.capabilitiesFound(codecs, address: address) ?? true }
         }
@@ -774,6 +775,10 @@ final class AppModel {
         devices.setPreferredCodec(codec, for: address)
         guard address == settings.activeDevice else { return }
         if status == .system { restartController() } else { controller?.updateOptions(codecOptions(for: address)) }
+    }
+
+    func applyIdleSuspend() {
+        controller?.idleSuspendSeconds = settings.idleSuspendSeconds
     }
 
     // Codec settings changed: the streaming session reselects with the new options
