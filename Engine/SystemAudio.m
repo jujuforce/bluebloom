@@ -377,7 +377,7 @@ static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
     if (head - tail > keep) atomic_store_explicit(&_read, head - keep, memory_order_release);
 }
 
-// The capture keeps running while nothing streams, so at START the buffer holds sound from before it (up to the 125 ms that
+// The capture keeps running while nothing streams, so at START the buffer holds sound from before it (up to the 200 ms that
 // keepRecentOnly keeps plus a 200 ms idle tick, and the START round trip). Sending that at once overfills the headphones before
 // they start playing, and the stream then loses more than it kept (GitHub PR #6 by SugarMGP; measured with Focal Bathys
 // on 2026-11-04, resuming from idle six times each):
