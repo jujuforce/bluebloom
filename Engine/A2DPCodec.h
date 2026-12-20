@@ -113,7 +113,8 @@ extern CodecID const CodecIDLDAC NS_SWIFT_NAME(ldac);          // @"ldac"
 // When the effective outgoing MTU changes while streaming (e.g. Wi-Fi switching between 2.4 GHz and 5 GHz), first ask the encoder whether it can adjust in place without resetting encoding state
 - (BOOL)applyOutMTU:(uint16_t)outMTU;
 // Called on the main queue right before a suspended or newly opened stream starts after START, while the streaming thread is not
-// running. Encoders whose stream must open fresh each time (start mute and fade-in) reset here
+// running. MediaStreamer start calls it with the streamer lock held, after dropping the whole packets encoded before the pause.
+// Encoders whose stream must open fresh each time (start mute and fade-in) reset here
 - (void)streamWillStart;
 @end
 

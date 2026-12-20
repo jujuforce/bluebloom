@@ -893,15 +893,18 @@ typedef NS_ENUM(int, LinkMode) { LinkTakes, LinkRefuses, LinkTakesHalfOnce };
 
 @end
 
-// Wraps an encoder and keeps a copy of every packet it put out. Passes streamWillStart on only when the wrapped encoder has it
+// Wraps an encoder and keeps a copy of every packet it put out, and counts the streamWillStart calls. Passes streamWillStart on
+// only when the wrapped encoder has it
 @interface CopyingEncoder : NSObject <A2DPEncoder>
 - (instancetype)initWithEncoder:(id<A2DPEncoder>)inner;
 @property (nonatomic, readonly) NSArray<NSData *> *packets;
+@property (nonatomic, readonly) NSUInteger startHooks;
 @end
 
 @implementation CopyingEncoder {
     id<A2DPEncoder> _inner;
     NSMutableArray<NSData *> *_packets;
+    NSUInteger _startHooks;
 }
 
 - (instancetype)initWithEncoder:(id<A2DPEncoder>)inner {
@@ -915,6 +918,7 @@ typedef NS_ENUM(int, LinkMode) { LinkTakes, LinkRefuses, LinkTakesHalfOnce };
 - (size_t)framesPerCall { return _inner.framesPerCall; }
 - (double)bitrateKbps { return _inner.bitrateKbps; }
 - (NSArray<NSData *> *)packets { @synchronized (self) { return [_packets copy]; } }
+- (NSUInteger)startHooks { @synchronized (self) { return _startHooks; } }
 
 - (NSArray<NSData *> *)encode:(const uint8_t *)pcm error:(NSString **)error {
     NSArray<NSData *> *packets = [_inner encode:pcm error:error];
@@ -925,6 +929,7 @@ typedef NS_ENUM(int, LinkMode) { LinkTakes, LinkRefuses, LinkTakesHalfOnce };
 }
 
 - (void)streamWillStart {
+    @synchronized (self) { _startHooks++; }
     [_inner streamWillStart];
 }
 
@@ -954,11 +959,13 @@ typedef struct {
     NSUInteger restartOffset;      // bytes it had got when the stream paused
     NSArray<NSData *> *packets;    // every packet the encoder put out
     NSUInteger firstAfterStart;    // index in packets of the first one encoded after START
+    NSUInteger secondStartAt;      // index in packets of the first one encoded after the second start call
+    NSUInteger startHooks;         // streamWillStart calls from the restart on
 } SuspendRun;
 
 // A tone through MediaStreamer into a HeadsetSocket, as A2DPSource streams it: about 0.3 s taken whole, then the link holds a
 // packet back as SUSPEND arrives (refused, or half taken and the rest refused), pause, start (which runs the encoder's start
-// hook), and about 0.1 s taken whole
+// hook), about 0.1 s taken whole, start again while streaming (a crossing START), and about 0.1 s more
 static SuspendRun RunSuspendAndStart(id<A2DPEncoder> inner, uint16_t mtu, LinkMode heldBack) {
     SuspendRun run = { nil };
     int fds[2];
@@ -979,11 +986,17 @@ static SuspendRun RunSuspendAndStart(id<A2DPEncoder> inner, uint16_t mtu, LinkMo
         run.firstAfterStart = encoder.packets.count;
         run.restartOffset = socket.taken.length;
         socket.mode = LinkTakes;
+        NSUInteger hooksBefore = encoder.startHooks;
         [streamer start];
         BOOL resumed = SpinUntil(2, ^BOOL { return encoder.packets.count >= run.firstAfterStart + 8; });
+        run.secondStartAt = encoder.packets.count;
+        [streamer start];
+        BOOL continued = SpinUntil(2, ^BOOL { return encoder.packets.count >= run.secondStartAt + 8; });
         [streamer pause];
-        if (!streamed || !held || !resumed) {
-            run.error = [NSString stringWithFormat:@"stream did not get going (streamed %d, packet held back %d, resumed %d)", streamed, held, resumed];
+        run.startHooks = encoder.startHooks - hooksBefore;
+        if (!streamed || !held || !resumed || !continued) {
+            run.error = [NSString stringWithFormat:@"stream did not get going (streamed %d, packet held back %d, resumed %d, continued %d)",
+                         streamed, held, resumed, continued];
         }
     }
     run.taken = socket.taken;
@@ -1041,6 +1054,20 @@ static void TestSuspendLeftover(void) {
     Check(whole.error == nil && whole.firstAfterStart >= 2 && SequenceAfterRestart(whole) == (uint16_t)(lastSent + 1),
           @"the RTP sequence has no gap across the restart: last packet sent before the pause %u, first after START %u", lastSent,
           SequenceAfterRestart(whole));
+
+    BOOL sequenceRuns = whole.error == nil && whole.firstAfterStart > 0;
+    BOOL secondMute = NO;
+    NSData *mute = sequenceRuns ? [whole.packets[whole.firstAfterStart] subdataWithRange:NSMakeRange(12, whole.packets[whole.firstAfterStart].length - 12)] : nil;
+    for (NSUInteger i = whole.firstAfterStart + 1; sequenceRuns && i < whole.packets.count; i++) {
+        sequenceRuns = Sequence(whole.packets[i]) == (uint16_t)(Sequence(whole.packets[i - 1]) + 1);
+        NSData *packet = whole.packets[i];
+        secondMute = secondMute || [[packet subdataWithRange:NSMakeRange(12, packet.length - 12)] isEqualToData:mute];
+    }
+    Check(sequenceRuns && !secondMute && whole.startHooks == 1 && whole.secondStartAt > whole.firstAfterStart &&
+          whole.packets.count >= whole.secondStartAt + 8,
+          @"start while streaming (a crossing START) leaves the stream alone: start hook calls from the restart on %lu, sequence %@, "
+          @"%@ second start mute, %lu packets after the second start", (unsigned long)whole.startHooks, sequenceRuns ? @"continuous" : @"broken",
+          secondMute ? @"a" : @"no", (unsigned long)(whole.packets.count - whole.secondStartAt));
 
     SuspendRun partial = RunSuspendAndStart(MakeEncoder(Px7Caps(), 48000, kAdaptive, NO, 895, @"00:00:00:00:05:02", &error), 895,
                                             LinkTakesHalfOnce);

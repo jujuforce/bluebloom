@@ -42,7 +42,7 @@ typedef struct {
 
 - (instancetype)initWithSocket:(L2CAPSocket *)socket rate:(double)rate source:(id<PCMSource>)source
                        encoder:(id<A2DPEncoder>)encoder label:(NSString *)label;
-// Starts streaming, or resumes it after pause; does nothing while running. An encoder with streamWillStart gets it here, with the
+// Starts streaming, or resumes it after pause, and does nothing while running. An encoder with streamWillStart gets it here, with the
 // media thread stopped: packets it encoded before the pause are dropped (the rest of one already partly written still goes out
 // first) and its RTP sequence continues from the last packet sent
 - (void)start;
