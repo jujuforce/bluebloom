@@ -129,7 +129,8 @@ cc_test(
 )
 
 # aptX Adaptive offline test: configuration bytes (R1 for the Px7 S2e, R2 when picked), RTP header, packet sizes and timestamps
-# at 48 and 96 kHz, payload equal to the vendored encoder's stream with the start mute and fade-in, the restart on START,
+# at 48 and 96 kHz, payload equal to the vendored encoder's stream with the start mute and fade-in, the restart on START (also
+# through MediaStreamer, with a packet held back at SUSPEND),
 # BitrateAdapter on the level ladder, MTU refusals, and no allocation on the encode path (counted on every malloc zone).
 # bazel test //tools/codectest:aptx_adaptive_stream or bazel run. Exit code is 0 when everything passes.
 # -ObjC keeps the codec classes, which register themselves in +load

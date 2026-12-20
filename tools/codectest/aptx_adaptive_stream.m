@@ -4,7 +4,9 @@
 // first 20 ms are silent and the next 4800 frames follow the raised-cosine curve), a fresh stream after streamWillStart,
 // BitrateAdapter moving the level ladder (with slow recovery pinned off) and braceFor:, the start level following a saved
 // lockout, applyConfiguration: in place for the same rate and R level, the HQ and LL switch in place (fade-out, silence, reset
-// at a packet boundary, fade-in, reversal, level hold, a restart during a switch), MTU refusals, and no allocation on the encode
+// at a packet boundary, fade-in, reversal, level hold, a restart during a switch), SUSPEND and START through MediaStreamer on a
+// socket that holds a packet back (after START the headset gets the restarted stream first, except the rest of a packet already
+// partly written, while classic aptX carries its held-back packet across), MTU refusals, and no allocation on the encode
 // path, also across a whole switch: the malloc-family entries of every malloc zone are swapped for counters that count only on
 // this thread, with a control allocation through Foundation.
 // bazel test //tools/codectest:aptx_adaptive_stream (or bazel run). Exit code is 0 when everything passes.
@@ -17,12 +19,17 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #import "A2DPCodec.h"
 #import "BBExperiments.h"
 #import "BBLog.h"
+#import "ClassicXPC.h"
 #import "Coexistence.h"
+#import "MediaStreamer.h"
 #import "PCMSource.h"
+#import "TestSources.h"
 // The vendored header mixes _Nullable with unannotated pointers, and objc_library passes its include path as -I, not -isystem
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
@@ -842,6 +849,206 @@ static void TestStreamWillStartDuringSwitch(void) {
     }
 }
 
+#pragma mark - SUSPEND and START through MediaStreamer
+
+typedef NS_ENUM(int, LinkMode) { LinkTakes, LinkRefuses, LinkTakesHalfOnce };
+
+// The media socket as bluetoothd's end sees it: takes whole sends, refuses them (EAGAIN, the send buffer still full), or takes
+// half of the next send and refuses after that. Keeps every byte it took. Nothing reaches the fd, so it always polls writable
+@interface HeadsetSocket : L2CAPSocket
+@property (nonatomic) LinkMode mode;
+@property (nonatomic, readonly) NSUInteger refused;
+@property (nonatomic, readonly) NSData *taken;
+@end
+
+@implementation HeadsetSocket {
+    NSMutableData *_taken;
+    LinkMode _mode;
+    NSUInteger _refused;
+}
+
+- (instancetype)initWithFD:(int)fd outMTU:(uint16_t)outMTU {
+    if ((self = [super initWithFD:fd outMTU:outMTU])) _taken = [NSMutableData data];
+    return self;
+}
+
+- (LinkMode)mode { @synchronized (self) { return _mode; } }
+- (void)setMode:(LinkMode)mode { @synchronized (self) { _mode = mode; } }
+- (NSUInteger)refused { @synchronized (self) { return _refused; } }
+- (NSData *)taken { @synchronized (self) { return [_taken copy]; } }
+
+- (ssize_t)sendBytes:(const void *)bytes length:(size_t)length {
+    @synchronized (self) {
+        if (_mode == LinkRefuses) {
+            _refused++;
+            errno = EAGAIN;
+            return -1;
+        }
+        size_t count = _mode == LinkTakesHalfOnce ? length / 2 : length;
+        if (_mode == LinkTakesHalfOnce) _mode = LinkRefuses;
+        [_taken appendBytes:bytes length:count];
+        return (ssize_t)count;
+    }
+}
+
+@end
+
+// Wraps an encoder and keeps a copy of every packet it put out. Passes streamWillStart on only when the wrapped encoder has it
+@interface CopyingEncoder : NSObject <A2DPEncoder>
+- (instancetype)initWithEncoder:(id<A2DPEncoder>)inner;
+@property (nonatomic, readonly) NSArray<NSData *> *packets;
+@end
+
+@implementation CopyingEncoder {
+    id<A2DPEncoder> _inner;
+    NSMutableArray<NSData *> *_packets;
+}
+
+- (instancetype)initWithEncoder:(id<A2DPEncoder>)inner {
+    if ((self = [super init])) {
+        _inner = inner;
+        _packets = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (size_t)framesPerCall { return _inner.framesPerCall; }
+- (double)bitrateKbps { return _inner.bitrateKbps; }
+- (NSArray<NSData *> *)packets { @synchronized (self) { return [_packets copy]; } }
+
+- (NSArray<NSData *> *)encode:(const uint8_t *)pcm error:(NSString **)error {
+    NSArray<NSData *> *packets = [_inner encode:pcm error:error];
+    @synchronized (self) {
+        for (NSData *packet in packets) [_packets addObject:[packet copy]];
+    }
+    return packets;
+}
+
+- (void)streamWillStart {
+    [_inner streamWillStart];
+}
+
+- (BOOL)respondsToSelector:(SEL)selector {
+    if (selector == @selector(streamWillStart)) return [_inner respondsToSelector:selector];
+    return [super respondsToSelector:selector] || [_inner respondsToSelector:selector];
+}
+
+- (id)forwardingTargetForSelector:(SEL)selector {
+    return [_inner respondsToSelector:selector] ? _inner : nil;
+}
+
+@end
+
+static BOOL SpinUntil(double seconds, BOOL (^condition)(void)) {
+    uint64_t end = mach_absolute_time() + BBSecondsToTicks(seconds);
+    while (!condition()) {
+        if (mach_absolute_time() >= end) return NO;
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, true);
+    }
+    return YES;
+}
+
+typedef struct {
+    NSString *error;
+    NSData *taken;                 // every byte the headset got, in order
+    NSUInteger restartOffset;      // bytes it had got when the stream paused
+    NSArray<NSData *> *packets;    // every packet the encoder put out
+    NSUInteger firstAfterStart;    // index in packets of the first one encoded after START
+} SuspendRun;
+
+// A tone through MediaStreamer into a HeadsetSocket, as A2DPSource streams it: about 0.3 s taken whole, then the link holds a
+// packet back as SUSPEND arrives (refused, or half taken and the rest refused), pause, the encoder's start hook when it has one
+// (beginStreaming from MediaReady), start, and about 0.1 s taken whole
+static SuspendRun RunSuspendAndStart(id<A2DPEncoder> inner, uint16_t mtu, LinkMode heldBack) {
+    SuspendRun run = { nil };
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        run.error = [NSString stringWithFormat:@"socketpair failed: errno %d", errno];
+        return run;
+    }
+    HeadsetSocket *socket = [[HeadsetSocket alloc] initWithFD:fds[0] outMTU:mtu];
+    CopyingEncoder *encoder = [[CopyingEncoder alloc] initWithEncoder:inner];
+    @autoreleasepool {
+        ToneSource *source = [[ToneSource alloc] initWithRate:48000 seconds:10];
+        MediaStreamer *streamer = [[MediaStreamer alloc] initWithSocket:socket rate:48000 source:source encoder:encoder label:@"suspend"];
+        [streamer start];
+        BOOL streamed = SpinUntil(2, ^BOOL { return socket.taken.length >= 20 * (NSUInteger)mtu / 2; });
+        socket.mode = heldBack;
+        BOOL held = SpinUntil(1, ^BOOL { return socket.refused > 0; });
+        [streamer pause];
+        run.firstAfterStart = encoder.packets.count;
+        run.restartOffset = socket.taken.length;
+        socket.mode = LinkTakes;
+        if ([streamer.encoder respondsToSelector:@selector(streamWillStart)]) [streamer.encoder streamWillStart];
+        [streamer start];
+        BOOL resumed = SpinUntil(2, ^BOOL { return encoder.packets.count >= run.firstAfterStart + 8; });
+        [streamer pause];
+        if (!streamed || !held || !resumed) {
+            run.error = [NSString stringWithFormat:@"stream did not get going (streamed %d, packet held back %d, resumed %d)", streamed, held, resumed];
+        }
+    }
+    run.taken = socket.taken;
+    run.packets = encoder.packets;
+    [socket close];
+    close(fds[1]);
+    return run;
+}
+
+// The bytes the headset got from the restart on begin with these, in this order
+static BOOL ResumesWith(SuspendRun run, NSArray<NSData *> *expected) {
+    NSUInteger at = run.restartOffset;
+    for (NSData *part in expected) {
+        if (at + part.length > run.taken.length || ![[run.taken subdataWithRange:NSMakeRange(at, part.length)] isEqualToData:part]) return NO;
+        at += part.length;
+    }
+    return YES;
+}
+
+static NSString *ResumeSummary(SuspendRun run) {
+    if (run.restartOffset >= run.taken.length || run.firstAfterStart == 0) return @"nothing after the restart";
+    NSData *leftover = run.packets[run.firstAfterStart - 1];
+    NSData *fresh = run.firstAfterStart < run.packets.count ? run.packets[run.firstAfterStart] : nil;
+    NSUInteger length = MIN(leftover.length, run.taken.length - run.restartOffset);
+    NSData *head = [run.taken subdataWithRange:NSMakeRange(run.restartOffset, length)];
+    if ([head isEqualToData:leftover]) return @"the headset got the packet left over from before the pause first";
+    if (fresh && head.length >= fresh.length && [[head subdataWithRange:NSMakeRange(0, fresh.length)] isEqualToData:fresh]) {
+        return @"the headset got the restarted stream's first packet first";
+    }
+    return [NSString stringWithFormat:@"the headset got something else first: %@", Hex([head subdataWithRange:NSMakeRange(0, MIN(16, head.length))])];
+}
+
+// After SUSPEND and START with the aptX Adaptive encoder restarted by its hook, the headset's first bytes come from the restarted
+// stream, except the rest of a packet already partly written. An encoder without the hook (classic aptX) carries its leftover
+// packet across, as its stream continues
+static void TestSuspendLeftover(void) {
+    printf("SUSPEND and START through MediaStreamer\n");
+    NSString *error = nil;
+    SuspendRun whole = RunSuspendAndStart(MakeEncoder(Px7Caps(), 48000, kAdaptive, NO, 895, @"00:00:00:00:05:01", &error), 895, LinkRefuses);
+    Check(whole.error == nil && whole.firstAfterStart > 0 && whole.firstAfterStart < whole.packets.count &&
+          ResumesWith(whole, @[whole.packets[whole.firstAfterStart]]),
+          @"a whole packet held back at SUSPEND: after START the headset gets the restarted stream's first packet first (%@%@)",
+          ResumeSummary(whole), whole.error ? [@", " stringByAppendingString:whole.error] : @"");
+
+    SuspendRun partial = RunSuspendAndStart(MakeEncoder(Px7Caps(), 48000, kAdaptive, NO, 895, @"00:00:00:00:05:02", &error), 895,
+                                            LinkTakesHalfOnce);
+    BOOL partialOk = partial.error == nil && partial.firstAfterStart > 0 && partial.firstAfterStart < partial.packets.count;
+    NSData *cut = partialOk ? partial.packets[partial.firstAfterStart - 1] : nil;
+    NSData *rest = cut ? [cut subdataWithRange:NSMakeRange(cut.length / 2, cut.length - cut.length / 2)] : nil;
+    Check(partialOk && ResumesWith(partial, @[rest, partial.packets[partial.firstAfterStart]]),
+          @"half a packet written at SUSPEND: after START the headset gets its other %lu bytes, then the restarted stream's first packet%@",
+          (unsigned long)rest.length, partial.error ? [@", " stringByAppendingString:partial.error] : @"");
+
+    A2DPCodec *aptx = [A2DPCodec codecWithID:CodecIDAptX];
+    CodecOptions *options = [CodecOptions new];
+    CodecConfiguration *configuration = [aptx configurationForCapability:aptx.fullCapabilityElement sampleRate:48000 options:options];
+    id<A2DPEncoder> classic = configuration ? [aptx encoderForConfiguration:configuration outMTU:895 options:options error:&error] : nil;
+    SuspendRun carried = classic ? RunSuspendAndStart(classic, 895, LinkRefuses) : (SuspendRun){ @"no classic aptX encoder" };
+    BOOL carriedOk = carried.error == nil && carried.firstAfterStart > 0 && carried.firstAfterStart < carried.packets.count;
+    Check(carriedOk && ResumesWith(carried, @[carried.packets[carried.firstAfterStart - 1], carried.packets[carried.firstAfterStart]]),
+          @"classic aptX (no start hook): the packet held back at SUSPEND goes out first after START, then the stream continues (%@%@)",
+          ResumeSummary(carried), carried.error ? [@", " stringByAppendingString:carried.error] : @"");
+}
+
 static void TestMTU(void) {
     printf("media MTU\n");
     NSString *error = nil;
@@ -1074,6 +1281,7 @@ int main(void) {
             TestReversal();
             TestLevelHold();
             TestStreamWillStartDuringSwitch();
+            TestSuspendLeftover();
             TestMTU();
             TestNoAllocation();
         }
