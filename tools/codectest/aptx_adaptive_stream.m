@@ -2,9 +2,10 @@
 // the Px7 S2e (R1) and for R2 headsets, the sample rates offered, RTP header, packet sizes and timestamps for R1 and R2 at 48 and
 // 96 kHz, payload bytes equal to the vendored encoder's own stream fed the same PCM with the start mute and fade-in (so the
 // first 20 ms are silent and the next 4800 frames follow the raised-cosine curve), a fresh stream after streamWillStart,
-// BitrateAdapter moving the level ladder (with slow recovery pinned off), the start level following a saved lockout, MTU
-// refusals, and no allocation on the encode path: the malloc-family entries of every malloc zone are swapped for counters
-// that count only on this thread, with a control allocation through Foundation.
+// BitrateAdapter moving the level ladder (with slow recovery pinned off) and braceFor:, the start level following a saved
+// lockout, applyConfiguration: in place only when the stream stays the same, MTU refusals, and no allocation on the encode
+// path: the malloc-family entries of every malloc zone are swapped for counters that count only on this thread, with a
+// control allocation through Foundation.
 // bazel test //tools/codectest:aptx_adaptive_stream (or bazel run). Exit code is 0 when everything passes.
 // APTX_TEST_VERBOSE=1 also prints the engine log.
 
@@ -450,7 +451,17 @@ static void TestAdaptiveBitrate(void) {
         NSArray<NSNumber *> *again = Timestamps(encoder, &tone, 100);
         Check(Follows(again, 0x2A0, 0x300) && LogContains(@"aptX Adaptive adaptive bitrate: link cannot sustain 364 kbps"),
               @"a drop within 3 s of the raise locks level 3 out");
+    }
+    @autoreleasepool {
+        NSString *error = nil;
+        id<A2DPEncoder> encoder = MakeEncoder(Px7Caps(), 48000, kAdaptive, NO, 895, @"00:00:00:00:00:06", &error);
+        Tone tone = { 48000, 0 };
+        NSArray<NSNumber *> *start = Timestamps(encoder, &tone, 50);
         [encoder braceFor:5];
+        [encoder tickAdaptiveBitrate:0.002 queueDepth:0];
+        NSArray<NSNumber *> *braced = Timestamps(encoder, &tone, 100);
+        Check(start.count > 0 && Follows(start, 0x2A0, 0x2A0) && Follows(braced, 0x2A0, 0x300) && encoder.bitrateKbps == 318,
+              @"braceFor: and one clear tick move level 3 to 2, timestamp 0x300 from the next packet");
     }
     NSString *error = nil;
     id<A2DPEncoder> encoder = MakeEncoder(Px7Caps(), 48000, kAdaptive, NO, 895, address, &error);
@@ -466,6 +477,26 @@ static void TestAdaptiveBitrate(void) {
     [ll tickAdaptiveBitrate:0.6 queueDepth:6];
     NSArray<NSNumber *> *llStamps = Timestamps(ll, &tone, 100);
     Check(llStamps.count > 0 && Follows(llStamps, 0x1E0, 0x1E0), @"low latency has no levels: a backlog changes nothing");
+}
+
+static void TestApplyConfiguration(void) {
+    printf("applyConfiguration\n");
+    A2DPCodec *codec = Codec();
+    NSString *error = nil;
+    CodecConfiguration *hi = [codec configurationForCapability:R2Caps(0xD1) sampleRate:96000 options:Options(kAdaptive, YES, nil)];
+    CodecConfiguration *hiLow = [codec configurationForCapability:R2Caps(0xD1) sampleRate:96000 options:Options(kLowLatency, YES, nil)];
+    id<A2DPEncoder> hiEncoder = [codec encoderForConfiguration:hi outMTU:895 options:Options(kAdaptive, YES, nil) error:&error];
+    Check(hiEncoder && [hiEncoder applyConfiguration:hiLow], @"96 kHz, Adaptive to Low latency (high quality either way): applied in place");
+
+    CodecConfiguration *hq = [codec configurationForCapability:Px7Caps() sampleRate:48000 options:Options(kAdaptive, NO, nil)];
+    CodecConfiguration *ll = [codec configurationForCapability:Px7Caps() sampleRate:48000 options:Options(kLowLatency, NO, nil)];
+    id<A2DPEncoder> hqEncoder = [codec encoderForConfiguration:hq outMTU:895 options:Options(kAdaptive, NO, nil) error:&error];
+    Check(hqEncoder && ![hqEncoder applyConfiguration:ll], @"48 kHz, high quality to low latency: a new encoder");
+
+    CodecConfiguration *r2 = [codec configurationForCapability:R2Caps(0xD1) sampleRate:48000 options:Options(kAdaptive, YES, nil)];
+    id<A2DPEncoder> r2Encoder = [codec encoderForConfiguration:r2 outMTU:895 options:Options(kAdaptive, YES, nil) error:&error];
+    Check(r2Encoder && ![r2Encoder applyConfiguration:hi], @"48 kHz to 96 kHz: a new encoder");
+    Check(r2Encoder && ![r2Encoder applyConfiguration:hq], @"R2 to R1 at the same rate and profile: a new encoder");
 }
 
 static void TestMTU(void) {
@@ -648,6 +679,7 @@ int main(void) {
             TestPackets();
             TestStreamWillStart();
             TestAdaptiveBitrate();
+            TestApplyConfiguration();
             TestMTU();
             TestNoAllocation();
         }

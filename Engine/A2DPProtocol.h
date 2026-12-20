@@ -63,8 +63,8 @@ static const size_t kAptxSamplesPerFrame = 4;
 static const int kAptxBitsPerSample = 16;
 static inline double AptxBitrateKbps(double rate) { return rate * kAptxFrameBytes * 8 / kAptxSamplesPerFrame / 1000; }
 
-// aptX Adaptive: aptx-adaptive-linux native/plugin/src/ids.h (AKS-Logic 3ed4d68). The codec information element after the
-// vendor header is 40 bytes long (APTX_CAPS_LEN)
+// aptX Adaptive: aptx-adaptive-linux native/plugin/src/ids.h (AKS-Logic 3ed4d68). The vendor block, starting at the vendor ID,
+// is 40 bytes long (APTX_CAPS_LEN)
 static const uint32_t kAptxAdaptiveVendorID = 0x000000D7;
 static const uint16_t kAptxAdaptiveCodecID = 0x00AD;
 enum { kAptxAdaptiveInfoBytes = 40 };
