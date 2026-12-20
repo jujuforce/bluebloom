@@ -122,6 +122,16 @@ static BOOL ParseTotals(NSString *label, unsigned long long *packets, double *au
     return NO;
 }
 
+static BOOL LogContains(NSString *text) {
+    [gLogLock lock];
+    NSArray<NSString *> *lines = [gLogLines copy];
+    [gLogLock unlock];
+    for (NSString *line in lines) {
+        if ([line containsString:text]) return YES;
+    }
+    return NO;
+}
+
 #pragma mark - SystemAudioSource without a device
 
 static void *IvarAddress(id object, const char *name, const char *encodingPrefix) {
@@ -208,8 +218,8 @@ static BOOL OnMediaThread(void) {
 
 // The media thread getting the CPU late, as under macOS Game Mode (2026-12-20, Stardew Valley: the stream took sound at about
 // half real time with the link idle, and an aptX Adaptive encode call of 0.04 ms took up to 27 ms). The first availableFrames
-// call of each wakeup (the pacing refill at the start of a pump) holds the thread off for lateSeconds, so every pump starts that
-// much after the thread asked to run
+// call of each wakeup (the pacing refill at the start of a pump, and the first call after a wait inside a pump) holds the
+// thread off for lateSeconds, so every time the thread waits it gets the CPU back that much late
 @interface LateMediaThreadSource : SignalingCaptureSource
 @property (nonatomic) double lateSeconds;
 @end
@@ -853,6 +863,12 @@ static const int kMaxAttempts = 3;
     }
     if (!first || last->seconds <= first->seconds) return 0;
     return (double)(last->encodedFrames - first->encodedFrames) / ((last->seconds - first->seconds) * _rate);
+}
+
+// Most sound (seconds) taken from the source within any window of the given length, from 1.5 s on (after the start's warm-up
+// and first packets): the largest burst the link is handed back to back
+- (double)largestBurstSeconds:(double)window {
+    return [self maxEncodeRateFrom:1.5 to:INFINITY window:window] * window;
 }
 
 // Live capture queued in the source at the first encode call at or after the given time (-1 if none). Nothing is encoded
@@ -3481,16 +3497,22 @@ int main(void) {
         silentFetch.verify = ^(Scenario *s) { CheckSilentFetch(s); };
         silentFetch.stallLimitMs = 25;
         [group1 addObject:silentFetch];
-        // aptX Adaptive Low latency (96 frames per encode call, 480-frame packets) from the virtual device, on time and with the
-        // media thread getting the CPU 25 ms late at every wakeup, as under macOS Game Mode. Encoding must keep up with capture
-        // either way: a late wakeup owes about 1.15 x 25 ms of sound, and a thread that only gets to send 1.25 packets (12.5 ms)
-        // per wakeup falls to about half real time, and the capture queue then throws away 0.3 s at a time
-        for (NSNumber *lateMs in @[@0, @25]) {
-            NSString *name = lateMs.intValue ? [NSString stringWithFormat:@"aptx-adaptive-ll-48k-960-event-late-%@ms", lateMs]
-                                             : @"aptx-adaptive-ll-48k-960-event";
-            Scenario *s = [Scenario capture:name codec:@"aptx-adaptive" rate:48000 chunk:960 seconds:6.5 link:healthy];
+        // aptX Adaptive Low latency (96 frames per encode call, 480-frame packets) from the virtual device: on time, with the
+        // media thread getting the CPU 25 ms late at every wakeup (as under macOS Game Mode), and with a fetch that
+        // never announces new sound (the thread wakes from 50 ms idle waits). Encoding must keep up with capture in all three: a
+        // late wakeup owes about 1.15 x 25 ms of sound, and a thread that only gets to send 1.25 packets (12.5 ms) per wakeup
+        // falls to about half real time, and the capture queue then throws away 0.3 s at a time. What a late wakeup catches up
+        // is the largest burst; idle time must not add up to one
+        struct { const char *name; double lateMs; BOOL silentFetch; } aptxCases[] = {
+            { "aptx-adaptive-ll-48k-960-event", 0, NO },
+            { "aptx-adaptive-ll-48k-960-event-late-25ms", 25, NO },
+            { "aptx-adaptive-ll-48k-960-silent-fetch", 0, YES },
+        };
+        for (size_t i = 0; i < sizeof aptxCases / sizeof aptxCases[0]; i++) {
+            Scenario *s = [Scenario capture:@(aptxCases[i].name) codec:@"aptx-adaptive" rate:48000 chunk:960 seconds:6.5 link:healthy];
             s.eventDriven = YES;
-            s.lateMediaThreadSeconds = lateMs.doubleValue / 1000;
+            s.silentFetch = aptxCases[i].silentFetch;
+            s.lateMediaThreadSeconds = aptxCases[i].lateMs / 1000;
             s.preset = @1;
             s.verify = ^(Scenario *scenario) {
                 CheckCommon(scenario);
@@ -3499,12 +3521,24 @@ int main(void) {
                     scenario.captureDropped / scenario.rate];
                 [scenario check:scenario.audioSeconds >= scenario.elapsed - 0.3 format:@"%.2f s of audio sent in %.2f s",
                     scenario.audioSeconds, scenario.elapsed];
-                [scenario check:scenario.behindSeconds <= 0.1 format:@"encoding keeps up with capture (behind %.0f ms <= 100 ms)",
-                    scenario.behindSeconds * 1000];
+                double behindLimit = scenario.silentFetch ? 0.08 + (double)scenario.chunk / scenario.rate : 0.1;
+                [scenario check:scenario.behindSeconds <= behindLimit format:@"encoding keeps up with capture (behind %.0f ms <= %.0f ms)",
+                    scenario.behindSeconds * 1000, behindLimit * 1000];
+                [scenario note:@"largest burst: %.1f ms of sound within 5 ms", [scenario largestBurstSeconds:0.005] * 1000];
+                // Without late wakeups at most one burst (1.25 packets, 12.5 ms) plus 10 ms paced at 1.15x: 24 ms. Idle time
+                // adding up would give up to 57.5 ms (50 ms at 1.15x). A late wakeup may catch up that much, plus what was left
+                // of the budget (under one 2 ms encode call)
+                double burst = [scenario largestBurstSeconds:0.010];
+                double burstLimit = scenario.lateMediaThreadSeconds > 0 ? 0.0595 : 0.024;
+                [scenario check:burst > 0 && burst <= burstLimit format:@"largest burst %.1f ms of sound within 10 ms <= %.1f ms",
+                    burst * 1000, burstLimit * 1000];
+                NSString *joinFailure = [scenario.name stringByAppendingString:@" media thread: could not join an audio work interval"];
+                [scenario check:!LogContains(joinFailure) format:@"media thread joined its audio work interval"];
             };
             // A held-off media thread also holds the fetch thread off (it waits for the streamer's lock to announce new sound):
-            // that lateness is the scenario itself, not the test machine
-            if (lateMs.intValue) s.stallLimitMs = 1000;
+            // that lateness is the scenario itself, not the test machine. The silent fetch sends up to 50 ms late by design
+            if (aptxCases[i].lateMs > 0) s.stallLimitMs = 1000;
+            if (aptxCases[i].silentFetch) s.stallLimitMs = 25;
             [group1 addObject:s];
         }
         // The link stops dead for 2 s (shorter than the 3 s stall report) and stays stopped: adaptive bitrate keeps stepping
