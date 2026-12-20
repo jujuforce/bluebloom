@@ -3483,16 +3483,16 @@ static int TestPassiveWarmupStateMachine(void) {
 @end
 
 @interface CountingFetch : SystemAudioSource
-- (int)countFetches;
+- (int)countFetchesForMilliseconds:(int)milliseconds;
 @end
 
 @implementation CountingFetch {
     _Atomic int _fetches;
 }
 - (void)poll { atomic_fetch_add(&_fetches, 1); }
-- (int)countFetches {
+- (int)countFetchesForMilliseconds:(int)milliseconds {
     atomic_store(&_fetches, 0);
-    mach_wait_until(mach_absolute_time() + BBSecondsToTicks(0.4));
+    mach_wait_until(mach_absolute_time() + BBSecondsToTicks(milliseconds / 1000.0));
     return atomic_load(&_fetches);
 }
 @end
@@ -3502,8 +3502,12 @@ static id NoWiFiClient(id self, SEL cmd) { return nil; }
 static int CheckFetches(CountingFetch *capture, int intervalMs, NSString *phase) {
     int failures = 0;
     int expected = 400 / intervalMs;
-    int count = [capture countFetches];
+    int count = [capture countFetchesForMilliseconds:400];
     EXPECT(abs(count - expected) <= MAX(2, expected / 5), @"%@: %d fetches in 400 ms, expected about %d", phase, count, expected);
+    if (intervalMs == 100) {
+        int sustained = [capture countFetchesForMilliseconds:1000];
+        EXPECT(sustained >= 8 && sustained <= 12, @"%@: %d fetches in the next second, expected about 10", phase, sustained);
+    }
     return failures;
 }
 
