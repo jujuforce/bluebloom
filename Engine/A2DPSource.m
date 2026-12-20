@@ -2140,6 +2140,9 @@ static const double kQuietPollInterval = 0.02;
 }
 
 - (void)beginStreaming {
+    // The encoder's start hook runs only on a START from MediaReady, while the media thread is stopped. When our START and the
+    // headphones' START cross and both are accepted, the second one finds the media thread already encoding
+    BOOL starting = _state == SourceStateMediaReady;
     _state = SourceStateStreaming;
     _streamedOnce = YES;
     if (!_streamer) {
@@ -2230,6 +2233,7 @@ static const double kQuietPollInterval = 0.02;
     if (_systemAudio) [_systemAudio dropBacklog];
     // Back to the streaming fetch interval now, not at the next idle check (up to 200 ms later)
     _systemAudio.lowPower = NO;
+    if (starting && [_streamer.encoder respondsToSelector:@selector(streamWillStart)]) [_streamer.encoder streamWillStart];
     [_streamer start];
     if (_systemAudio && !_idleTimer) {
         __weak typeof(self) weakSelf = self;
