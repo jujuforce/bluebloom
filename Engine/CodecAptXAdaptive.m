@@ -343,10 +343,7 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
     BOOL switching = _stream && Switching(_stream, _config);
     _fade = FadeStartMute;
     _fadeFrame = 0;
-    if (_stream && !_encodedSinceStart && !switching) {
-        aptx_stream_hold_level(_stream, 0);
-        return;
-    }
+    if (_stream && !_encodedSinceStart && !switching) return;
     aptx_stream_free(_stream);
     _stream = aptx_stream_new(_config, _budget);
     if (!_stream) {
