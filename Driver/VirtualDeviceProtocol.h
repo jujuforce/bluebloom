@@ -27,6 +27,14 @@ enum { kBBPropertyHardwareVolume = 'aptm' };
 // uses it to show the volume the headphones' buttons set. From CFBundleVersion 9
 enum { kBBPropertyVolumeScalar = 'aptv' };
 
+enum {
+    kBBPropertyOutputLatencyMs = 'aptl',
+    kBBReleaseOutputLatency = 0,
+    kBBMinimumOutputLatencyMs = 20,
+    kBBMaximumOutputLatencyMs = 520,
+    kBBDefaultOutputLatencyMs = 250,
+};
+
 // Client presence, on the driver's plug-in object (not the device; find it with kAudioHardwarePropertyTranslateBundleIDToPlugIn
 // and kBBPlugInBundleID). CFNumber: Blue Bloom (the app or the command-line tool) writes a nonzero value every
 // kBBClientAliveInterval seconds while it runs and 0 when it quits. The driver publishes the device only while a client is alive:

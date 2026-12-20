@@ -3,6 +3,17 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 
+cc_test(
+    name = "driver_delay",
+    size = "small",
+    srcs = ["driver_delay.c"],
+    linkopts = [
+        "-framework", "CoreAudio",
+        "-framework", "CoreFoundation",
+    ],
+    deps = ["//Driver:driver_with_test_clock"],
+)
+
 # libldacdec (MIT, see ldacdec/LICENSE, ldacdec/VERSION): open-source LDAC decoder, used only to verify our bitstream
 cc_library(
     name = "ldacdec",

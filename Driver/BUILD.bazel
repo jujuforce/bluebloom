@@ -10,6 +10,15 @@ cc_library(
 )
 
 cc_library(
+    name = "driver_with_test_clock",
+    testonly = True,
+    srcs = ["BlueBloomDevice.c"],
+    local_defines = ["mach_absolute_time=TestClock"],
+    visibility = ["//tools/codectest:__pkg__"],
+    deps = [":protocol"],
+)
+
+cc_library(
     name = "BlueBloomDeviceLib",
     srcs = ["BlueBloomDevice.c"],
     deps = [":protocol"],

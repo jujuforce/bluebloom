@@ -38,8 +38,6 @@ enum {
 // aptX only goes up to 48k; LDAC and others support 88.2k / 96k. The app sets the nominal sample rate from the current codec and source
 static const Float64 kSampleRates[] = { 44100.0, 48000.0, 88200.0, 96000.0 };
 #define kSampleRateCount    (sizeof(kSampleRates) / sizeof(kSampleRates[0]))
-// Output latency reported to macOS: the headphones report 220ms of playback delay, plus Blue Bloom's send queue, so 250ms is used, letting video players align audio and picture with it
-#define kOutputLatencySeconds 0.25
 #define kVolumeMinDB        (-64.0f)
 
 static pthread_mutex_t gStateMutex = PTHREAD_MUTEX_INITIALIZER;
@@ -123,6 +121,108 @@ static Boolean gHoldWhileSound = false;
 static UInt64 gLastSoundTicks = 0;
 static UInt64 gQuietTicks = 0;
 
+typedef struct {
+    pid_t owner;
+    int milliseconds;
+} OutputLatency;
+
+static const OutputLatency kDefaultLatency = { 0, kBBDefaultOutputLatencyMs };
+static OutputLatency gAppliedLatency = { 0, kBBDefaultOutputLatencyMs };
+static OutputLatency gDesiredLatency = { 0, kBBDefaultOutputLatencyMs };
+static UInt64 gNextLatencyAction = kSampleRateCount;
+static UInt64 gPendingLatencyAction;
+static Boolean gLatencySuperseded;
+
+static Boolean ActiveClientLocked(pid_t pid, UInt64 now) {
+    if (pid <= 0) return false;
+    for (int i = 0; i < kMaxClients; i++) {
+        if (gClientPIDs[i] == pid && now - gClientBeats[i] <= gClientTimeoutTicks) return true;
+    }
+    return false;
+}
+
+static UInt64 StageLatencyLocked(OutputLatency target) {
+    if (gPendingLatencyAction) {
+        if (gDesiredLatency.owner != target.owner || gDesiredLatency.milliseconds != target.milliseconds) {
+            gLatencySuperseded = true;
+        }
+        gDesiredLatency = target;
+        return 0;
+    }
+    gDesiredLatency = target;
+    if (target.milliseconds == gAppliedLatency.milliseconds) {
+        gAppliedLatency.owner = target.owner;
+        return 0;
+    }
+    gLatencySuperseded = false;
+    gPendingLatencyAction = gNextLatencyAction++;
+    return gPendingLatencyAction;
+}
+
+static OSStatus SubmitLatency(UInt64 action);
+
+static void SubmitSupersedingLatency(void *context) {
+    SubmitLatency((uintptr_t)context);
+}
+
+static OSStatus FinishLatency(UInt64 action, Boolean perform) {
+    pthread_mutex_lock(&gClientMutex);
+    if (!action || action != gPendingLatencyAction) {
+        pthread_mutex_unlock(&gClientMutex);
+        return kAudioHardwareBadDeviceError;
+    }
+    gPendingLatencyAction = 0;
+    UInt64 now = mach_absolute_time();
+    if (gDesiredLatency.owner && !ActiveClientLocked(gDesiredLatency.owner, now)) {
+        gDesiredLatency = kDefaultLatency;
+        gLatencySuperseded = true;
+    }
+    Boolean changed = perform && gDesiredLatency.milliseconds != gAppliedLatency.milliseconds;
+    UInt64 next = 0;
+    if (perform) {
+        gAppliedLatency = gDesiredLatency;
+    } else if (gLatencySuperseded) {
+        next = StageLatencyLocked(gDesiredLatency);
+    } else {
+        gDesiredLatency = ActiveClientLocked(gAppliedLatency.owner, now) ? gAppliedLatency : kDefaultLatency;
+    }
+    pthread_mutex_unlock(&gClientMutex);
+    if (changed) NotifyChanged(kObjectID_PlugIn, kBBPropertyOutputLatencyMs, kAudioObjectPropertyScopeGlobal);
+    if (next) dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), (void *)(uintptr_t)next, SubmitSupersedingLatency);
+    return noErr;
+}
+
+static OSStatus SubmitLatency(UInt64 action) {
+    if (!action) return noErr;
+    OSStatus result = gHost->RequestDeviceConfigurationChange(gHost, kObjectID_Device, action, NULL);
+    if (result != noErr) FinishLatency(action, false);
+    return result;
+}
+
+static OSStatus RequestLatency(pid_t pid, CFNumberRef number) {
+    double ms;
+    if (!CFNumberGetValue(number, kCFNumberDoubleType, &ms) || !isfinite(ms) || trunc(ms) != ms ||
+        (ms != kBBReleaseOutputLatency && (ms < kBBMinimumOutputLatencyMs || ms > kBBMaximumOutputLatencyMs))) {
+        return kAudioHardwareIllegalOperationError;
+    }
+    pthread_mutex_lock(&gClientMutex);
+    if (!ActiveClientLocked(pid, mach_absolute_time()) || (!ms && gDesiredLatency.owner && pid != gDesiredLatency.owner)) {
+        pthread_mutex_unlock(&gClientMutex);
+        return kAudioHardwareIllegalOperationError;
+    }
+    UInt64 action = StageLatencyLocked(ms ? (OutputLatency){ pid, (int)ms } : kDefaultLatency);
+    pthread_mutex_unlock(&gClientMutex);
+    return SubmitLatency(action);
+}
+
+static UInt64 ReleaseExpiredLatencyLocked(UInt64 now, Boolean newClient) {
+    if ((gDesiredLatency.owner && !ActiveClientLocked(gDesiredLatency.owner, now)) ||
+        (newClient && !gDesiredLatency.owner && gAppliedLatency.milliseconds != kBBDefaultOutputLatencyMs)) {
+        return StageLatencyLocked(kDefaultLatency);
+    }
+    return 0;
+}
+
 static void SetPublished(Boolean published) {
     if (atomic_exchange(&gPublished, published) == published) return;
     NotifyChanged(kObjectID_PlugIn, kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal);
@@ -169,12 +269,14 @@ static Boolean ShouldPublishLocked(UInt64 now) {
 
 static void ClientBeat(pid_t pid, Boolean alive) {
     if (pid <= 0) pid = -1;  // the host did not say who it is: all such clients share one slot
-    UInt64 now = mach_absolute_time();
     pthread_mutex_lock(&gClientMutex);
+    UInt64 now = mach_absolute_time();
     int slot = -1;
     for (int i = 0; i < kMaxClients && slot < 0; i++) {
         if (gClientPIDs[i] == pid) slot = i;
     }
+    Boolean newClient = alive && (slot < 0 || now - gClientBeats[slot] > gClientTimeoutTicks);
+    UInt64 action = newClient ? ReleaseExpiredLatencyLocked(now, true) : 0;
     if (alive) {
         // A new client takes a free slot, or the one that beat longest ago when all are taken
         for (int i = 0; i < kMaxClients && slot < 0; i++) {
@@ -193,30 +295,27 @@ static void ClientBeat(pid_t pid, Boolean alive) {
         gClientPIDs[slot] = 0;
     }
     Boolean publish = ShouldPublishLocked(now);
+    if (!action) action = ReleaseExpiredLatencyLocked(now, false);
     pthread_mutex_unlock(&gClientMutex);
+    SubmitLatency(action);
     SetPublished(publish);
 }
 
 // Whether this client process has recently sent a presence beat (see kBBPropertyClientAlive)
 static Boolean IsActiveClient(pid_t pid) {
-    if (pid <= 0) return false;
-    UInt64 now = mach_absolute_time();
-    Boolean active = false;
     pthread_mutex_lock(&gClientMutex);
-    for (int i = 0; i < kMaxClients; i++) {
-        if (gClientPIDs[i] == pid && now - gClientBeats[i] <= gClientTimeoutTicks) {
-            active = true;
-            break;
-        }
-    }
+    Boolean active = ActiveClientLocked(pid, mach_absolute_time());
     pthread_mutex_unlock(&gClientMutex);
     return active;
 }
 
 static void CheckClients(void *context) {
     pthread_mutex_lock(&gClientMutex);
-    Boolean publish = ShouldPublishLocked(mach_absolute_time());
+    UInt64 now = mach_absolute_time();
+    Boolean publish = ShouldPublishLocked(now);
+    UInt64 action = ReleaseExpiredLatencyLocked(now, false);
     pthread_mutex_unlock(&gClientMutex);
+    SubmitLatency(action);
     SetPublished(publish);
 }
 
@@ -353,10 +452,9 @@ static OSStatus AptX_RemoveDeviceClient(AudioServerPlugInDriverRef inDriver, Aud
     return inDeviceObjectID == kObjectID_Device ? noErr : kAudioHardwareBadObjectError;
 }
 
-// Sample rate changes go through the host's configuration change flow: requested in SetPropertyData, actually applied here; inChangeAction is an index into kSampleRates
 static OSStatus AptX_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt64 inChangeAction, void *inChangeInfo) {
     if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
-    if (inChangeAction >= kSampleRateCount) return kAudioHardwareBadDeviceError;
+    if (inChangeAction >= kSampleRateCount) return FinishLatency(inChangeAction, true);
     pthread_mutex_lock(&gStateMutex);
     gSampleRate = kSampleRates[inChangeAction];
     UpdateTicksPerFrame();
@@ -365,6 +463,8 @@ static OSStatus AptX_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef
 }
 
 static OSStatus AptX_AbortDeviceConfigurationChange(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt64 inChangeAction, void *inChangeInfo) {
+    if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
+    if (inChangeAction >= kSampleRateCount) return FinishLatency(inChangeAction, false);
     return noErr;
 }
 
@@ -383,6 +483,7 @@ static Boolean PlugInHasProperty(const AudioObjectPropertyAddress *address) {
         case kAudioPlugInPropertyResourceBundle:
         case kAudioObjectPropertyCustomPropertyInfoList:
         case kBBPropertyClientAlive:
+        case kBBPropertyOutputLatencyMs:
         case kBBPropertyHardwareVolume:
         case kBBPropertyVolumeScalar:
             return true;
@@ -502,7 +603,7 @@ static OSStatus AptX_IsPropertySettable(AudioServerPlugInDriverRef inDriver, Aud
     switch (inObjectID) {
         case kObjectID_PlugIn:
             *outIsSettable = inAddress->mSelector == kBBPropertyClientAlive || inAddress->mSelector == kBBPropertyHardwareVolume ||
-                             inAddress->mSelector == kBBPropertyVolumeScalar;
+                             inAddress->mSelector == kBBPropertyVolumeScalar || inAddress->mSelector == kBBPropertyOutputLatencyMs;
             break;
         case kObjectID_Device:
             *outIsSettable = inAddress->mSelector == kAudioDevicePropertyNominalSampleRate || inAddress->mSelector == kBBPropertyHardwareVolume;
@@ -548,7 +649,7 @@ static OSStatus AptX_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver, Au
     if ((inObjectID == kObjectID_Device && (inAddress->mSelector == kAudioObjectPropertyName || inAddress->mSelector == kBBPropertyAudioData ||
                                             inAddress->mSelector == kBBPropertyHardwareVolume)) ||
         (inObjectID == kObjectID_PlugIn && (inAddress->mSelector == kBBPropertyClientAlive || inAddress->mSelector == kBBPropertyHardwareVolume ||
-                                            inAddress->mSelector == kBBPropertyVolumeScalar))) {
+                                            inAddress->mSelector == kBBPropertyVolumeScalar || inAddress->mSelector == kBBPropertyOutputLatencyMs))) {
         *outDataSize = sizeof(CFStringRef);
         return noErr;
     }
@@ -608,11 +709,21 @@ static OSStatus GetPlugInProperty(const AudioObjectPropertyAddress *address, UIn
                 { kBBPropertyClientAlive, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone },
                 { kBBPropertyHardwareVolume, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone },
                 { kBBPropertyVolumeScalar, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone },
+                { kBBPropertyOutputLatencyMs, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone },
             };
             UInt32 count = inDataSize / sizeof(AudioServerPlugInCustomPropertyInfo);
             if (count > sizeof(list) / sizeof(list[0])) count = sizeof(list) / sizeof(list[0]);
             memcpy(outData, list, count * sizeof(AudioServerPlugInCustomPropertyInfo));
             *outDataSize = count * sizeof(AudioServerPlugInCustomPropertyInfo);
+            return noErr;
+        }
+        case kBBPropertyOutputLatencyMs: {
+            CHECK_SIZE(CFPropertyListRef);
+            pthread_mutex_lock(&gClientMutex);
+            int ms = gAppliedLatency.milliseconds;
+            pthread_mutex_unlock(&gClientMutex);
+            *(CFPropertyListRef *)outData = CFNumberCreate(NULL, kCFNumberIntType, &ms);
+            *outDataSize = sizeof(CFPropertyListRef);
             return noErr;
         }
         case kBBPropertyClientAlive: {
@@ -741,9 +852,12 @@ static OSStatus GetDeviceProperty(const AudioObjectPropertyAddress *address, UIn
             return noErr;
         case kAudioDevicePropertyLatency:
             CHECK_SIZE(UInt32);
+            pthread_mutex_lock(&gClientMutex);
             pthread_mutex_lock(&gStateMutex);
-            *(UInt32 *)outData = address->mScope == kAudioObjectPropertyScopeOutput ? (UInt32)(gSampleRate * kOutputLatencySeconds) : 0;
+            *(UInt32 *)outData = address->mScope == kAudioObjectPropertyScopeOutput ?
+                (UInt32)lround(gSampleRate * gAppliedLatency.milliseconds / 1000) : 0;
             pthread_mutex_unlock(&gStateMutex);
+            pthread_mutex_unlock(&gClientMutex);
             *outDataSize = sizeof(UInt32);
             return noErr;
         case kAudioDevicePropertySafetyOffset:
@@ -1049,12 +1163,16 @@ static OSStatus AptX_SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioO
     switch (inObjectID) {
         case kObjectID_PlugIn: {
             if (inAddress->mSelector != kBBPropertyClientAlive && inAddress->mSelector != kBBPropertyHardwareVolume &&
-                inAddress->mSelector != kBBPropertyVolumeScalar) {
+                inAddress->mSelector != kBBPropertyVolumeScalar && inAddress->mSelector != kBBPropertyOutputLatencyMs) {
                 return kAudioHardwareUnknownPropertyError;
             }
             CHECK_SIZE(CFPropertyListRef);
             CFPropertyListRef value = *(const CFPropertyListRef *)inData;
             if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return kAudioHardwareIllegalOperationError;
+            if (inAddress->mSelector == kBBPropertyOutputLatencyMs) {
+                if (inDataSize != sizeof(CFPropertyListRef) || inQualifierDataSize) return kAudioHardwareBadPropertySizeError;
+                return RequestLatency(inClientProcessID, value);
+            }
             if (inAddress->mSelector == kBBPropertyClientAlive) {
                 int alive = 0;
                 if (!CFNumberGetValue(value, kCFNumberIntType, &alive)) return kAudioHardwareIllegalOperationError;
