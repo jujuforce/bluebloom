@@ -7,7 +7,8 @@ cd "${0:A:h}/.."
 # Build for this Mac's architecture (.bazelrc defaults to arm64); hw.optional.arm64 is also 1 in a Rosetta shell, where
 # uname -m would say x86_64 although Core Audio needs an arm64 driver
 if [[ $(sysctl -in hw.optional.arm64) == 1 ]]; then cpu=arm64; else cpu=x86_64; fi
-bazel build --macos_cpus=$cpu //App:BlueBloom
+if (( $+commands[bazelisk] )); then bazel=bazelisk; else bazel=bazel; fi
+$bazel build --macos_cpus=$cpu //App:BlueBloom
 DEST=/Applications
 # First quit the running version so it hands the headphones back to macOS (the app treats SIGTERM as a normal quit)
 pkill -TERM -x BlueBloom || true
@@ -24,6 +25,6 @@ if [[ -d "$HOME/Applications/BlueBloom.app" ]]; then
     rm -rf "$HOME/Applications/BlueBloom.app"
     echo "Removed the old copy in ~/Applications"
 fi
-ditto -x -k "$(bazel cquery --macos_cpus=$cpu --output=files //App:BlueBloom 2>/dev/null)" "$DEST"
+ditto -x -k "$($bazel cquery --macos_cpus=$cpu --output=files //App:BlueBloom 2>/dev/null)" "$DEST"
 echo "Installed: $DEST/BlueBloom.app"
 open "$DEST/BlueBloom.app"

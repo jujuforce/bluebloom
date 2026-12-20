@@ -1,0 +1,17 @@
+[tools]
+"aqua:bazelbuild/bazelisk" = "1.31.0"
+
+[tasks.build]
+description = "Build the app and the CLI"
+run = "bazelisk build //App:BlueBloom //CLI:bluebloom"
+
+[tasks.test]
+description = "Run the offline codec tests"
+run = "bazelisk test //tools/codectest:all"
+
+[tasks.codectest]
+description = "Encode a test tone with every codec, no headphones needed"
+run = [
+  "bazelisk build //CLI:bluebloom",
+  "bazel-bin/CLI/bluebloom codectest",
+]

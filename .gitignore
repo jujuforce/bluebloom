@@ -8,3 +8,6 @@ __pycache__/
 /CLAUDE.md
 # Release builds and packages (tools/release.sh)
 /dist/
+# Local scratch files and git worktrees
+/.scratch/
+/.worktrees/
