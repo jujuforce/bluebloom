@@ -118,6 +118,17 @@ extern CodecID const CodecIDLDAC NS_SWIFT_NAME(ldac);          // @"ldac"
 - (void)streamWillStart;
 @end
 
+typedef struct {
+    uint64_t vendorSource;
+    uint64_t vendor;
+    uint64_t product;
+} A2DPDeviceID;
+
+typedef struct {
+    int senderMs;
+    int calibratedHeadsetMs;
+} A2DPOutputDelay;
+
 @interface A2DPCodec : NSObject
 @property (nonatomic, readonly) CodecID identifier;
 @property (nonatomic, readonly) NSString *displayName;
@@ -163,6 +174,7 @@ extern CodecID const CodecIDLDAC NS_SWIFT_NAME(ldac);          // @"ldac"
 // Build a configuration for a sample rate; nil when the headphone capabilities do not allow it
 - (nullable CodecConfiguration *)configurationForCapability:(NSData *)element sampleRate:(double)rate options:(CodecOptions *)options;
 - (BOOL)prefersLowLatencyCaptureForConfiguration:(CodecConfiguration *)configuration;
+- (A2DPOutputDelay)outputDelayForConfiguration:(CodecConfiguration *)configuration deviceID:(A2DPDeviceID)deviceID;
 // Called before configuring the headphones: whether the encoder itself can be opened (e.g. a codec library that needs initialization); default YES
 - (BOOL)prepareWithError:(NSString *_Nullable *_Nullable)error;
 // Effective media channel outgoing MTU to hand to the encoder. When prefer2DH5 is YES (e.g. Wi-Fi active on 2.4 GHz),

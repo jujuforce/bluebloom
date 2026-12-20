@@ -14,6 +14,7 @@
 #import "HeadsetAudioGuard.h"
 #import "SystemAudio.h"
 #import "TestSources.h"
+#import "VirtualDeviceKeepAlive.h"
 #include "VirtualDeviceProtocol.h"
 
 static const uint8_t kLocalSeid = 1;
@@ -302,6 +303,13 @@ typedef void (^ReplyBlock)(uint8_t messageType, const uint8_t *payload, size_t l
     BOOL _useGetAllCapabilities;
     SinkEndpoint *_chosen;          // Currently configured endpoint
     BOOL _configuredDelayReporting; // The SET_CONFIGURATION for _configuration carried the Delay Reporting category
+    CodecConfiguration *_delayConfiguration;
+    A2DPOutputDelay _outputDelay;
+    int _requestedLatencyMs;
+    int _previousProfileDelayMs;
+    double _candidateDelayMs;
+    uint8_t _candidateLabel;
+    BOOL _confirmedDelay;
     A2DPCodec *_codec;
     NSMutableDictionary<CodecID, NSNumber *> *_failedCodecs;  // Codecs that failed in this session → CodecFallbackReason
     NSMutableSet<NSNumber *> *_unsettableRates;               // Virtual device sample rates tried but not settable (old driver, or the write was refused)
@@ -363,9 +371,21 @@ A2DPIdleStep A2DPIdleStepFor(BOOL streaming, BOOL resumable, double quietSeconds
     return resumable && quietSeconds < 0.5 && suspendedSeconds > 1 ? A2DPIdleStepResume : A2DPIdleStepNone;
 }
 
+static IOBluetoothSDPServiceRecord *DeviceIDRecord(IOBluetoothDevice *device) {
+    return [device getServiceRecordForUUID:[IOBluetoothSDPUUID uuid16:kBluetoothSDPUUID16ServiceClassPnPInformation]];
+}
+
+static A2DPDeviceID DeviceID(IOBluetoothSDPServiceRecord *record) {
+    return (A2DPDeviceID){
+        .vendorSource = [[record getAttributeDataElement:0x0205] getNumberValue].unsignedLongLongValue,
+        .vendor = [[record getAttributeDataElement:0x0201] getNumberValue].unsignedLongLongValue,
+        .product = [[record getAttributeDataElement:0x0202] getNumberValue].unsignedLongLongValue,
+    };
+}
+
 NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
     NSMutableString *text = [NSMutableString stringWithFormat:@"class 0x%06X", (unsigned)device.classOfDevice];
-    IOBluetoothSDPServiceRecord *record = [device getServiceRecordForUUID:[IOBluetoothSDPUUID uuid16:kBluetoothSDPUUID16ServiceClassPnPInformation]];
+    IOBluetoothSDPServiceRecord *record = DeviceIDRecord(device);
     if (!record) {
         [text appendString:@", no Device ID record"];
         return text;
@@ -1511,9 +1531,10 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
         }
         case kSigDelayReport:
             // Delay is big-endian 16-bit in units of 0.1ms: BlueZ avdtp.c struct delay_req and L2054 ntohs(req->delay)
-            if (length >= 3) {
+            if (length == 3 && payload[0] == kLocalSeid << 2 && _configuration && !_stopping) {
                 _headsetDelayMs = (payload[1] << 8 | payload[2]) / 10.0;
                 BBLog(@"  Headphones report playback delay %.1f ms", _headsetDelayMs);
+                [self considerHeadsetDelay:_headsetDelayMs label:label];
             }
             [self respond:signal label:label messageType:kMsgAccept payload:NULL length:0];
             break;
@@ -1912,6 +1933,8 @@ static NSString *ProcessLabel(pid_t pid) {
 
 - (void)sendConfiguration:(CodecConfiguration *)configuration endpoint:(SinkEndpoint *)endpoint {
     if (endpoint != _chosen) _configureRetries = 0;
+    _headsetDelayMs = 0;
+    _delayConfiguration = nil;
     _chosen = endpoint;
     _codec = endpoint.codec;
     _configuration = configuration;
@@ -1965,6 +1988,7 @@ static NSString *ProcessLabel(pid_t pid) {
         self->_configureRetries = 0;
         self->_openRetries = 0;
         self->_state = SourceStateConfigured;
+        [self updateOutputDelay];
         [self openWhenQuiet:0];
     }];
 }
@@ -2147,14 +2171,57 @@ static const double kQuietPollInterval = 0.02;
     return options;
 }
 
-- (void)updateCaptureCadence {
+- (void)requestLatency:(int)milliseconds {
+    if (milliseconds == _requestedLatencyMs) return;
+    if ([VirtualDeviceKeepAlive requestOutputLatencyMs:milliseconds]) {
+        _requestedLatencyMs = milliseconds;
+        BBLog(@"Requested virtual output latency %d ms", milliseconds ?: kBBDefaultOutputLatencyMs);
+    }
+}
+
+- (void)updateOutputDelay {
+    if (_stopping || _delayConfiguration == _configuration) return;
+    _previousProfileDelayMs = _delayConfiguration && _requestedLatencyMs ? _requestedLatencyMs - _outputDelay.senderMs : 0;
+    if (_delayConfiguration) _headsetDelayMs = 0;
+    _delayConfiguration = _configuration;
+    _candidateDelayMs = 0;
+    _confirmedDelay = NO;
+    _outputDelay = (A2DPOutputDelay){0};
+    if (_useVirtualDevice && _configuredDelayReporting) {
+        _outputDelay = [_codec outputDelayForConfiguration:_configuration deviceID:DeviceID(DeviceIDRecord(_device))];
+    }
+    [self requestLatency:_outputDelay.calibratedHeadsetMs ? _outputDelay.calibratedHeadsetMs + _outputDelay.senderMs : kBBReleaseOutputLatency];
+}
+
+- (void)considerHeadsetDelay:(double)milliseconds label:(uint8_t)label {
+    if (_state != SourceStateStreaming || !_outputDelay.senderMs || _confirmedDelay) return;
+    int calibration = _outputDelay.calibratedHeadsetMs;
+    if (milliseconds < 20 || milliseconds > 500 || (calibration && fabs(milliseconds - calibration) > 30) ||
+        fabs(milliseconds - _previousProfileDelayMs) <= 2) {
+        _candidateDelayMs = 0;
+        return;
+    }
+    if (fabs(milliseconds - _candidateDelayMs) > 2) {
+        _candidateDelayMs = milliseconds;
+        _candidateLabel = label;
+        return;
+    }
+    if (label == _candidateLabel) return;
+    _confirmedDelay = YES;
+    int stable = (int)lround((milliseconds + _candidateDelayMs) / 2);
+    if (abs(stable - calibration) >= 5) [self requestLatency:stable + _outputDelay.senderMs];
+}
+
+- (void)updateCaptureTiming {
     _systemAudio.lowLatencyPolling = [_codec prefersLowLatencyCaptureForConfiguration:_configuration];
+    [self updateOutputDelay];
 }
 
 - (void)beginStreaming {
     _state = SourceStateStreaming;
     _streamedOnce = YES;
-    [self updateCaptureCadence];
+    _candidateDelayMs = 0;
+    [self updateCaptureTiming];
     if (!_streamer) {
         id<PCMSource> source = nil;
         if (_systemAudio) {
@@ -2610,12 +2677,13 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
     if (!_streamer) {
         // Not streaming yet: the encoder is built from the new configuration when streaming starts
         _configuration = configuration;
+        [self updateOutputDelay];
         BBLog(@"%@: switching to %@ (encoder parameters only, no renegotiation)", reason, configuration.summary);
         return YES;
     }
     if ([_streamer applyConfiguration:configuration]) {
         _configuration = configuration;
-        [self updateCaptureCadence];
+        [self updateCaptureTiming];
         BBLog(@"%@: switching to %@ while streaming (applied in place by the encoder)", reason, configuration.summary);
         return YES;
     }
@@ -2635,7 +2703,7 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
     }
     _encoderMTU = mtu;
     _configuration = configuration;
-    [self updateCaptureCadence];
+    [self updateCaptureTiming];
     BBLog(@"%@: switching to %@ while streaming (encoder swapped only, no renegotiation)", reason, configuration.summary);
     return YES;
 }
@@ -2762,6 +2830,7 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
 - (void)stopWithReason:(NSString *)reason exitCode:(int)exitCode {
     if (_stopping) return;
     _stopping = YES;
+    [self requestLatency:kBBReleaseOutputLatency];
     _exitCode = exitCode;
     // A takeover under way ends here: its delayed steps do nothing anymore, and the warmup's silence stops
     _takeoverGeneration++;

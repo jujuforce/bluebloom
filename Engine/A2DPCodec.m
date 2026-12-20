@@ -380,6 +380,10 @@ static NSMutableArray<Class> *gCodecClasses;
     return NO;
 }
 
+- (A2DPOutputDelay)outputDelayForConfiguration:(CodecConfiguration *)configuration deviceID:(A2DPDeviceID)deviceID {
+    return (A2DPOutputDelay){0};
+}
+
 - (BOOL)prepareWithError:(NSString **)error {
     return YES;
 }

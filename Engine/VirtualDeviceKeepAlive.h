@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)start;
 // Stops beating and tells the driver this process is gone, so it withdraws the device at once unless another client is alive
 + (void)stop;
++ (BOOL)requestOutputLatencyMs:(int)milliseconds;
 // Waits (running the current run loop on the main thread) until the device is published; YES when it is there
 + (BOOL)waitForDevice:(double)timeout;
 // When sound is playing into the device, asks the Now Playing app to pause and waits until the device goes silent (at most

@@ -597,6 +597,17 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
     return [configuration.parameters[@"profile"] intValue] == APTX_PROFILE_LL;
 }
 
+- (A2DPOutputDelay)outputDelayForConfiguration:(CodecConfiguration *)configuration deviceID:(A2DPDeviceID)deviceID {
+    if (configuration.sampleRate != 48000) return (A2DPOutputDelay){0};
+    BOOL lowLatency = [self prefersLowLatencyCaptureForConfiguration:configuration];
+    BOOL px7S2e = deviceID.vendorSource == 1 && deviceID.vendor == 0x19B5 && deviceID.product == 0x0030 &&
+                  ![configuration.parameters[@"r2"] boolValue];
+    return (A2DPOutputDelay){
+        .senderMs = lowLatency ? 7 : 20,
+        .calibratedHeadsetMs = px7S2e ? (lowLatency ? 80 : 200) : 0,
+    };
+}
+
 - (id<A2DPEncoder>)encoderForConfiguration:(CodecConfiguration *)configuration outMTU:(uint16_t)outMTU options:(CodecOptions *)options error:(NSString **)error {
     NSDictionary *p = configuration.parameters;
     enum aptx_profile profile = [p[@"profile"] intValue] == APTX_PROFILE_LL ? APTX_PROFILE_LL : APTX_PROFILE_HQ;

@@ -14,6 +14,20 @@ cc_test(
     deps = ["//Driver:driver_with_test_clock"],
 )
 
+objc_library(
+    name = "output_delay_lib",
+    testonly = True,
+    srcs = ["output_delay.m"],
+    linkopts = ["-ObjC"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "output_delay",
+    size = "small",
+    deps = [":output_delay_lib"],
+)
+
 # libldacdec (MIT, see ldacdec/LICENSE, ldacdec/VERSION): open-source LDAC decoder, used only to verify our bitstream
 cc_library(
     name = "ldacdec",

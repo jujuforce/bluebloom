@@ -33,16 +33,19 @@ static AudioObjectID DeviceObject(void) {
     return status == noErr ? device : kAudioObjectUnknown;
 }
 
-// Whether the driver took the beat; NO when it is missing or predates kBBPropertyClientAlive
-static BOOL Beat(int alive) {
+static BOOL WriteNumber(AudioObjectPropertySelector selector, int value) {
     AudioObjectID plugIn = PlugInObject();
     if (plugIn == kAudioObjectUnknown) return NO;
-    AudioObjectPropertyAddress address = { kBBPropertyClientAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    AudioObjectPropertyAddress address = { selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     if (!AudioObjectHasProperty(plugIn, &address)) return NO;
-    CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &alive);
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &value);
     OSStatus status = AudioObjectSetPropertyData(plugIn, &address, 0, NULL, sizeof(number), &number);
     CFRelease(number);
     return status == noErr;
+}
+
+static BOOL Beat(int alive) {
+    return WriteNumber(kBBPropertyClientAlive, alive);
 }
 
 static BOOL RunningSomewhere(AudioObjectID device) {
@@ -100,6 +103,10 @@ static void BeatGoneAtExit(void) {
 }
 
 @implementation VirtualDeviceKeepAlive
+
++ (BOOL)requestOutputLatencyMs:(int)milliseconds {
+    return WriteNumber(kBBPropertyOutputLatencyMs, milliseconds);
+}
 
 + (void)start {
     @synchronized (self) {
