@@ -41,6 +41,7 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreAudio/CoreAudio.h>
+#import <CoreWLAN/CoreWLAN.h>
 #import <objc/runtime.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -54,6 +55,7 @@
 #include <unistd.h>
 
 #import "A2DPCodec.h"
+#import "A2DPProtocol.h"
 #import "A2DPSource.h"
 #import "BBExperiments.h"
 #import "BBLog.h"
@@ -3458,6 +3460,131 @@ static int TestPassiveWarmupStateMachine(void) {
     return failures;
 }
 
+@interface A2DPSource (FetchTest)
+- (void)beginStreaming;
+- (BOOL)swapEncoderFor:(CodecConfiguration *)configuration reason:(NSString *)reason;
+- (void)suspendStreamWithReason:(NSString *)reason;
+- (void)handleCommand:(uint8_t)signal label:(uint8_t)label payload:(const uint8_t *)payload length:(size_t)length;
+@end
+
+@interface FetchSession : A2DPSource
+@end
+
+@implementation FetchSession
+- (BOOL)refreshBLEHIDCoexistence { return NO; }
+- (void)sendCommand:(uint8_t)signal payload:(const uint8_t *)payload length:(size_t)length
+              reply:(void (^)(uint8_t, const uint8_t *, size_t))reply {
+    if (signal != kSigSuspend) exit(2);
+    reply(kMsgAccept, NULL, 0);
+}
+- (void)write:(NSData *)packet {
+    if (packet.length != 2 || ((const uint8_t *)packet.bytes)[1] != kSigSuspend) exit(2);
+}
+@end
+
+@interface CountingFetch : SystemAudioSource
+- (int)countFetches;
+@end
+
+@implementation CountingFetch {
+    _Atomic int _fetches;
+}
+- (void)poll { atomic_fetch_add(&_fetches, 1); }
+- (int)countFetches {
+    atomic_store(&_fetches, 0);
+    mach_wait_until(mach_absolute_time() + BBSecondsToTicks(0.4));
+    return atomic_load(&_fetches);
+}
+@end
+
+static id NoWiFiClient(id self, SEL cmd) { return nil; }
+
+static int CheckFetches(CountingFetch *capture, int intervalMs, NSString *phase) {
+    int failures = 0;
+    int expected = 400 / intervalMs;
+    int count = [capture countFetches];
+    EXPECT(abs(count - expected) <= MAX(2, expected / 5), @"%@: %d fetches in 400 ms, expected about %d", phase, count, expected);
+    return failures;
+}
+
+static int TestProfileSwitches(FetchSession *session, CountingFetch *capture, CodecConfiguration *ll, CodecConfiguration *hq) {
+    int failures = 0;
+    EXPECT([session swapEncoderFor:hq reason:@"HQ"], @"switch to HQ");
+    failures += CheckFetches(capture, 20, @"HQ");
+    EXPECT([session swapEncoderFor:ll reason:@"LL"], @"switch to low latency");
+    failures += CheckFetches(capture, 10, @"low latency");
+    [session suspendStreamWithReason:@"idle"];
+    failures += CheckFetches(capture, 100, @"idle suspend");
+    EXPECT([session swapEncoderFor:hq reason:@"HQ while suspended"], @"switch while suspended");
+    failures += CheckFetches(capture, 100, @"still suspended");
+    [session beginStreaming];
+    failures += CheckFetches(capture, 20, @"resume HQ");
+    uint8_t seid = 1 << 2;
+    [session handleCommand:kSigSuspend label:0 payload:&seid length:1];
+    EXPECT([session swapEncoderFor:ll reason:@"LL while suspended"], @"restore low latency");
+    failures += CheckFetches(capture, 100, @"remote suspend");
+    [session beginStreaming];
+    failures += CheckFetches(capture, 10, @"resume low latency");
+    return failures;
+}
+
+static int TestCaptureCadence(void) {
+    int failures = 0;
+    printf("capture-cadence\n");
+    A2DPCodec *adaptive = [A2DPCodec codecWithID:@"aptx-adaptive"];
+    CodecOptions *options = [CodecOptions new];
+    options.preferredCodec = adaptive.identifier;
+    options.presets = @{adaptive.identifier: @1};
+    CodecConfiguration *ll = [adaptive configurationForCapability:adaptive.fullCapabilityElement sampleRate:48000 options:options];
+    CodecConfiguration *hq = [adaptive configurationForCapability:adaptive.fullCapabilityElement sampleRate:48000 options:[CodecOptions new]];
+    NSMutableData *r2 = [adaptive.fullCapabilityElement mutableCopy];
+    ((uint8_t *)r2.mutableBytes)[8] = 0xD1;
+    ((uint8_t *)r2.mutableBytes)[17] = 1;
+    CodecConfiguration *highRate = [adaptive configurationForCapability:r2 sampleRate:96000 options:options];
+    CodecConfiguration *llR2 = [adaptive configurationForCapability:r2 sampleRate:48000 options:options];
+    CodecOptions *hqOptions = [CodecOptions new];
+    hqOptions.preferredCodec = adaptive.identifier;
+    CodecConfiguration *hqR2 = [adaptive configurationForCapability:r2 sampleRate:48000 options:hqOptions];
+    A2DPCodec *sbc = [A2DPCodec codecWithID:CodecIDSBC];
+    CodecConfiguration *other = [sbc configurationForCapability:sbc.fullCapabilityElement sampleRate:48000 options:[CodecOptions new]];
+    Method wifi = class_getClassMethod(CWWiFiClient.class, @selector(sharedWiFiClient));
+    IMP original = method_setImplementation(wifi, (IMP)NoWiFiClient);
+    FetchSession *session = [FetchSession new];
+    session.useVirtualDevice = YES;
+    session.options = options;
+    for (CodecConfiguration *config in @[llR2, highRate, ll, other]) {
+        int fds[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) exit(2);
+        BOOL smallMTU = config == ll;
+        L2CAPSocket *socket = [[L2CAPSocket alloc] initWithFD:fds[0] outMTU:smallMTU ? 363 : 895];
+        CountingFetch *capture = (id)MakeCaptureSourceOfClass(CountingFetch.class, config.sampleRate);
+        [capture setValue:@YES forKey:@"pollMode"];
+        SetObjectIvar(session, "_codec", [A2DPCodec codecWithID:config.codec]);
+        SetObjectIvar(session, "_configuration", config);
+        SetObjectIvar(session, "_media", socket);
+        SetObjectIvar(session, "_systemAudio", capture);
+        [session beginStreaming];
+        failures += CheckFetches(capture, config == ll || config == llR2 ? 10 : 20, config.summary);
+        if (smallMTU) {
+            BOOL accepted = [session swapEncoderFor:hq reason:@"does not fit"];
+            EXPECT(!accepted && session.configuration == ll, @"failed replacement leaves low latency active");
+            failures += CheckFetches(capture, 10, @"failed switch");
+        } else if (config == llR2) {
+            failures += TestProfileSwitches(session, capture, llR2, hqR2);
+            EXPECT([session swapEncoderFor:hq reason:@"replace R2 with R1"], @"replace encoder");
+            failures += CheckFetches(capture, 20, @"replacement HQ");
+        }
+        [GetObjectIvar(session, "_streamer") pause];
+        SetObjectIvar(session, "_streamer", nil);
+        [capture stop];
+        [socket close];
+        close(fds[1]);
+    }
+    QuietStopSource(session);
+    method_setImplementation(wifi, original);
+    return failures;
+}
+
 #undef EXPECT
 
 // STREAMER_TEST_ONLY=<substring> runs only the scenarios whose name contains it
@@ -3757,6 +3884,8 @@ int main(void) {
             }
         }
 
+        const char *only = getenv("STREAMER_TEST_ONLY");
+        if (!only || [@"capture-cadence" containsString:@(only)]) failures += TestCaptureCadence();
         for (NSString *key in experimentKeys) {
             id stored = storedExperiments[key];
             if ([stored isKindOfClass:NSNull.class]) [[NSUserDefaults standardUserDefaults] removeObjectForKey:key];

@@ -593,6 +593,10 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
                                          nominalKbps:kbps summary:summary parameters:parameters];
 }
 
+- (BOOL)prefersLowLatencyCaptureForConfiguration:(CodecConfiguration *)configuration {
+    return [configuration.parameters[@"profile"] intValue] == APTX_PROFILE_LL;
+}
+
 - (id<A2DPEncoder>)encoderForConfiguration:(CodecConfiguration *)configuration outMTU:(uint16_t)outMTU options:(CodecOptions *)options error:(NSString **)error {
     NSDictionary *p = configuration.parameters;
     enum aptx_profile profile = [p[@"profile"] intValue] == APTX_PROFILE_LL ? APTX_PROFILE_LL : APTX_PROFILE_HQ;

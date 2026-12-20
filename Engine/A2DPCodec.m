@@ -376,6 +376,10 @@ static NSMutableArray<Class> *gCodecClasses;
     return nil;
 }
 
+- (BOOL)prefersLowLatencyCaptureForConfiguration:(CodecConfiguration *)configuration {
+    return NO;
+}
+
 - (BOOL)prepareWithError:(NSString **)error {
     return YES;
 }

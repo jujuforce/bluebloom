@@ -94,6 +94,7 @@ static NSString *StatusText(OSStatus status) {
 // 20 ms: each fetch is a call into coreaudiod and the driver, and at 10 ms these calls were most of the app's own CPU time while
 // streaming (sampled 2026-11-30: 4.5 % of a core); the headphones buffer about 200 ms
 static const uint64_t kPollIntervalNs = 20 * NSEC_PER_MSEC;
+static const uint64_t kLowLatencyPollIntervalNs = 10 * NSEC_PER_MSEC;
 static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
 
 - (instancetype)initWithError:(NSString **)error {
@@ -415,7 +416,6 @@ static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
     return frames;
 }
 
-// Every 20 ms (kPollIntervalNs), fetch newly written sound from the driver's ring buffer (the headphones buffer about 220 ms, so a 20 ms fetch interval does not affect continuity)
 - (void)startPolling {
     _cursor = -1;
     _generation = 0;
@@ -433,13 +433,20 @@ static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
 
 - (void)applyPollInterval {
     if (!_pollTimer) return;
-    uint64_t interval = _lowPower ? kLowPowerPollIntervalNs : kPollIntervalNs;
+    uint64_t interval = _lowLatencyPolling ? kLowLatencyPollIntervalNs : kPollIntervalNs;
+    if (_lowPower) interval = kLowPowerPollIntervalNs;
     // Leeway lets the system batch the wakeups with others; 10 % of the interval keeps fetches well inside the headphones' ~200 ms buffer
     dispatch_source_set_timer(_pollTimer, DISPATCH_TIME_NOW, interval, MAX(interval / 10, NSEC_PER_MSEC));
 }
 
 - (BOOL)signalsData {
     return _pollMode;
+}
+
+- (void)setLowLatencyPolling:(BOOL)lowLatencyPolling {
+    if (!_pollMode || _lowLatencyPolling == lowLatencyPolling) return;
+    _lowLatencyPolling = lowLatencyPolling;
+    if (!_lowPower) [self applyPollInterval];
 }
 
 - (BOOL)lowPower {

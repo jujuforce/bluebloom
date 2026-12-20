@@ -1537,6 +1537,7 @@ NSString *A2DPDeviceIdentity(IOBluetoothDevice *device) {
                 break;
             }
             [_streamer pause];
+            _systemAudio.lowPower = YES;
             _state = SourceStateMediaReady;
             _remoteSuspended = YES;
             _remoteSuspendSawSilence = !_systemAudio || _systemAudio.secondsSinceSound > 1.0;
@@ -2146,9 +2147,14 @@ static const double kQuietPollInterval = 0.02;
     return options;
 }
 
+- (void)updateCaptureCadence {
+    _systemAudio.lowLatencyPolling = [_codec prefersLowLatencyCaptureForConfiguration:_configuration];
+}
+
 - (void)beginStreaming {
     _state = SourceStateStreaming;
     _streamedOnce = YES;
+    [self updateCaptureCadence];
     if (!_streamer) {
         id<PCMSource> source = nil;
         if (_systemAudio) {
@@ -2472,6 +2478,7 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
         self->_commandInFlight = NO;
         if (messageType != kMsgAccept || self->_state != SourceStateStreaming) return;
         [self->_streamer pause];
+        self->_systemAudio.lowPower = YES;
         self->_state = SourceStateMediaReady;
         self->_idleSuspended = YES;
         self->_suspendedTicks = mach_absolute_time();
@@ -2608,6 +2615,7 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
     }
     if ([_streamer applyConfiguration:configuration]) {
         _configuration = configuration;
+        [self updateCaptureCadence];
         BBLog(@"%@: switching to %@ while streaming (applied in place by the encoder)", reason, configuration.summary);
         return YES;
     }
@@ -2627,6 +2635,7 @@ NSString *SourceTakeoverDescription(SourceTakeover takeover) {
     }
     _encoderMTU = mtu;
     _configuration = configuration;
+    [self updateCaptureCadence];
     BBLog(@"%@: switching to %@ while streaming (encoder swapped only, no renegotiation)", reason, configuration.summary);
     return YES;
 }

@@ -45,7 +45,7 @@ NS_ASSUME_NONNULL_BEGIN
 // Keep it short: it runs between two fetches
 @property (atomic, copy, nullable) void (^dataHandler)(void);
 @property (atomic, copy, nullable) void (^suspendedSoundHandler)(void);
-// While the stream is suspended (silence), fetch from the virtual device every 100 ms instead of every 20 ms
+@property (nonatomic) BOOL lowLatencyPolling;
 @property (nonatomic) BOOL lowPower;
 
 @end
