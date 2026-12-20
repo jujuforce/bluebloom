@@ -726,25 +726,29 @@ extension CodecPreset {
         return context.maxKbps > 0 ? min(nominal, context.maxKbps) : nominal
     }
 
+    // A fixed tier on the codec's bitrate ladder; a named preset is a mode of its own and is titled by its name
+    var isFixedTier: Bool { !isAdaptive && name == nil }
+
     // Tiers in the codec's declared order: adaptive, highest, middle…, lowest
     func title(in presets: [CodecPreset], context: QualityContext = QualityContext()) -> String {
         guard let kbps = effectiveKbps(context) else { return String(localized: "Adaptive (best effort)") }
         let value = Format.kbps(kbps)
-        let fixed = presets.filter { !$0.isAdaptive }.map(\.identifier)
+        if let name { return String(localized: "\(name) · \(value)") }
+        let fixed = presets.filter(\.isFixedTier).map(\.identifier)
         if fixed.first == identifier { return String(localized: "Quality · \(value)") }
         if fixed.last == identifier { return String(localized: "Connection · \(value)") }
         return String(localized: "Balanced · \(value)")
     }
 
     func shortTitle(_ context: QualityContext = QualityContext()) -> String {
-        effectiveKbps(context).map(Format.kbps) ?? String(localized: "Adaptive")
+        name ?? effectiveKbps(context).map(Format.kbps) ?? String(localized: "Adaptive")
     }
 
     // The highest fixed tier has no room to step down, so on a busy link it drops out instead (GitHub issue #4: LDAC at 909 kbps
     // needed about 928 kbps on air, the link drained at most about 935, and every dip lost audio; Adaptive stayed at that rate
     // most of the time and stepped down briefly)
     func isHighestFixed(in presets: [CodecPreset]) -> Bool {
-        !isAdaptive && presets.first(where: { !$0.isAdaptive })?.identifier == identifier
+        isFixedTier && presets.first(where: \.isFixedTier)?.identifier == identifier
     }
 }
 

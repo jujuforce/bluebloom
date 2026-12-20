@@ -252,10 +252,11 @@ final class AppModel {
         return isFixedWithAdaptiveAvailable(codec)
     }
 
-    // A fixed bitrate while the codec has an adaptive mode: the Adaptive tier among the presets, or the AAC and SBC switches
+    // A fixed bitrate tier while the codec has an adaptive mode: the Adaptive tier among the presets, or the AAC and SBC switches.
+    // A named preset (such as Low latency) is a mode of its own, so it gets no Adaptive suggestion
     func isFixedWithAdaptiveAvailable(_ codec: A2DPCodec) -> Bool {
         if !codec.presets.isEmpty {
-            return codec.presets.contains(where: \.isAdaptive) && settings.preset(for: codec)?.isAdaptive == false
+            return codec.presets.contains(where: \.isAdaptive) && settings.preset(for: codec)?.isFixedTier == true
         }
         switch codec.identifier {
         case .aac: return !settings.aacAdaptive
@@ -291,8 +292,14 @@ final class AppModel {
 
     // The codec is streaming with an adaptive bitrate: it has an adaptive mode and the settings don't fix the bitrate
     func usesAdaptiveBitrate(_ codec: A2DPCodec) -> Bool {
-        let hasAdaptive = codec.presets.contains(where: \.isAdaptive) || codec.identifier == .aac || codec.identifier == .sbc
-        return hasAdaptive && !isFixedWithAdaptiveAvailable(codec)
+        if !codec.presets.isEmpty {
+            return settings.preset(for: codec)?.isAdaptive == true
+        }
+        switch codec.identifier {
+        case .aac: return settings.aacAdaptive
+        case .sbc: return settings.sbcAdaptive
+        default: return false
+        }
     }
 
     // "Use Adaptive" in the dropout notice: switch the current codec to its adaptive mode

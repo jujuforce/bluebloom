@@ -24,7 +24,10 @@ extern CodecID const CodecIDLDAC NS_SWIFT_NAME(ldac);          // @"ldac"
 @property (nonatomic, readonly) double kbps;           // Nominal bitrate for the 48k family (the cap for adaptive tiers)
 @property (nonatomic, readonly) double kbps44;         // Nominal bitrate for the 44.1k family
 @property (nonatomic, readonly) double minimumKbps;    // Floor for adaptive tiers; same as kbps for fixed tiers
+// Name of a fixed preset that is a mode of its own rather than a step on the bitrate ladder (e.g. "Low latency"); nil for rate tiers, which the UI titles by position
+@property (nonatomic, readonly, copy, nullable) NSString *name;
 + (instancetype)presetWithID:(NSInteger)identifier kbps:(double)kbps kbps44:(double)kbps44;
++ (instancetype)presetWithID:(NSInteger)identifier name:(NSString *)name kbps:(double)kbps kbps44:(double)kbps44;
 + (instancetype)adaptivePresetWithID:(NSInteger)identifier kbps:(double)kbps kbps44:(double)kbps44 minimumKbps:(double)minimumKbps;
 // Nominal bitrate at a sample rate; rate 0 means the 48k family
 - (double)kbpsAtSampleRate:(double)rate NS_SWIFT_NAME(kbps(atSampleRate:));

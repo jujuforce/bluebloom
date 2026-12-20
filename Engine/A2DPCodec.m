@@ -116,6 +116,12 @@ double A2DPBestSampleRate(NSArray<NSNumber *> *rates, double desired, BOOL stric
     return preset;
 }
 
++ (instancetype)presetWithID:(NSInteger)identifier name:(NSString *)name kbps:(double)kbps kbps44:(double)kbps44 {
+    CodecPreset *preset = [self presetWithID:identifier kbps:kbps kbps44:kbps44];
+    preset->_name = [name copy];
+    return preset;
+}
+
 + (instancetype)adaptivePresetWithID:(NSInteger)identifier kbps:(double)kbps kbps44:(double)kbps44 minimumKbps:(double)minimumKbps {
     CodecPreset *preset = [self presetWithID:identifier kbps:kbps kbps44:kbps44];
     preset->_adaptive = YES;
