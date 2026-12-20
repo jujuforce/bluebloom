@@ -1,9 +1,11 @@
 #!/bin/zsh
 # Generate ThirdPartyNotices.txt, the third-party notices shipped with the app: called at build time by third_party_notices in App/BUILD.bazel,
 # with the content taken from each library's own license, NOTICE and VERSION in third_party, so it matches the code actually compiled in.
-# Usage: make-notices.sh <output> LICENSE ldac/LICENSE ldac/NOTICE ldac/VERSION sbc/NOTICE sbc/VERSION freeaptx/COPYING freeaptx/VERSION
+# Usage: make-notices.sh <output> LICENSE ldac/LICENSE ldac/NOTICE ldac/VERSION sbc/NOTICE sbc/VERSION freeaptx/COPYING freeaptx/VERSION \
+#        aptx-adaptive/LICENSE aptx-adaptive/LEGAL.md aptx-adaptive/VERSION
 set -euo pipefail
 out=$1 app_license=$2 ldac_license=$3 ldac_notice=$4 ldac_version=$5 sbc_notice=$6 sbc_version=$7 aptx_copying=$8 aptx_version=$9
+adaptive_license=${10} adaptive_legal=${11} adaptive_version=${12}
 rule='────────────────────────────────────────────────────────────'
 # Line 1 of VERSION is the library name, commit and date; line 2 (if present) is the source URL of that commit
 source_lines() {
@@ -44,11 +46,26 @@ source_lines() {
     print "build is part of Blue Bloom's source code (third_party/libfreeaptx); you may modify it and rebuild"
     print "Blue Bloom from that source to use your modified version."
     print; print $rule
+    print "aptx-adaptive-linux, aptX Adaptive encoder, by AKS-Logic"
+    print "Copyright (c) 2026 Prateek Mittal (AKS-Logic)"
+    source_lines $adaptive_version
+    print "License: MIT License (full text below)"
+    print
+    print "The encoder's number tables were reconstructed by its author from shipped binaries and from"
+    print "measured Bluetooth traffic, as the project's legal notes below explain."
+    print "The header native/include/safec.h is part of the LLVM Project, under the Apache License 2.0"
+    print "with LLVM Exceptions (https://llvm.org/LICENSE.txt)."
+    print; print "Legal notes (LEGAL.md):"; print
+    cat $adaptive_legal
+    print; print $rule
     print "Apache License 2.0"; print
     cat $ldac_license
     print; print $rule
     print "GNU Lesser General Public License 2.1"; print
     cat $aptx_copying
+    print; print $rule
+    print "MIT License (aptx-adaptive-linux)"; print
+    cat $adaptive_license
     print; print $rule
     print "MIT License (Blue Bloom)"; print
     cat $app_license

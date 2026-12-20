@@ -9,6 +9,7 @@ The app ships the same information as `ThirdPartyNotices.txt` (Settings › Abou
 | [`libldac`](libldac) | libldac, Sony Corporation | LDAC encoder and adaptive bitrate | Apache License 2.0 (`LICENSE`, `NOTICE`) | AOSP `platform/external/libldac` at `eeee1a3` (2025-01-10) |
 | [`sbc`](sbc) | SBC codec from AOSP `packages/modules/Bluetooth`, Broadcom Corporation | SBC encoder (the decoder is used by tests only) | Apache License 2.0 (`NOTICE`) | AOSP `system/embdrv/sbc` at `745ee92` (2025-03-17) |
 | [`libfreeaptx`](libfreeaptx) | libfreeaptx | aptX and aptX HD encoder | GNU LGPL 2.1 or later (`COPYING`) | [regularhunter/libfreeaptx](https://github.com/regularhunter/libfreeaptx) at `476e2d5` (2026-03-25) |
+| [`aptx-adaptive`](aptx-adaptive) | aptx-adaptive-linux, AKS-Logic | aptX Adaptive encoder | MIT (`LICENSE`, `LEGAL.md`), `safec.h` Apache License 2.0 with LLVM Exceptions | [AKS-LOGIC/aptx-adaptive-linux](https://github.com/AKS-LOGIC/aptx-adaptive-linux) at `3ed4d68` (2026-12-16) |
 
 ## libldac
 
@@ -28,6 +29,15 @@ The app ships the same information as `ThirdPartyNotices.txt` (Settings › Abou
 - Copyright (C) 2017 Aurelien Jacobs; (C) 2018–2020 Pali Rohár; (C) 2025 Hunter Wardlaw. GNU Lesser General Public License, version 2.1 or (at your option) any later version; see [`libfreeaptx/COPYING`](libfreeaptx/COPYING).
 - `freeaptx.c`, `freeaptx.h` and `COPYING` are identical to the upstream commit above.
 - Blue Bloom links libfreeaptx statically. The complete source code of libfreeaptx as used in the build is in this directory; you may modify it and rebuild Blue Bloom from source to use your modified version.
+
+## aptx-adaptive
+
+- Copyright (c) 2026 Prateek Mittal (AKS-Logic). MIT License, see [`aptx-adaptive/LICENSE`](aptx-adaptive/LICENSE). The project's legal notes are in [`aptx-adaptive/LEGAL.md`](aptx-adaptive/LEGAL.md).
+- Pinned at commit `3ed4d6876d596aa2331acff388a40df16b30898d`, the last commit under the MIT License. The next upstream commit moved the project to a non-commercial license.
+- `LEGAL.md` states that the encoder's number tables were reconstructed by its author from shipped binaries and from measured Bluetooth traffic, and were not copied from vendor code.
+- Copied unmodified from upstream: `native/clean/src`, `native/clean/include`, `native/include/safec.h`, the tests `native/clean/tests/parity.c` and `native/clean/tests/no_alloc.c`, the reference data in `tests/vectors`, `LICENSE` and `LEGAL.md`. Everything is under the MIT License except `safec.h`, which is part of the LLVM Project under the Apache License 2.0 with LLVM Exceptions (see its own header).
+- `tests/vectors` holds the upstream encoder's expected output. It is identical to `tests/vectors` in [theacrat/aptx-linux](https://github.com/theacrat/aptx-linux). The tests use it to check the encoder byte for byte and are not part of the app.
+- `BUILD.bazel` and `VERSION` are Blue Bloom's own files (MIT), not part of upstream.
 
 ## Test-only code outside this directory
 
