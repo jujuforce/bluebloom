@@ -8,8 +8,9 @@ set -euo pipefail
 cd "${0:A:h}/../.."
 OUT=${1:-$(mktemp -d)}
 mkdir -p "$OUT/app" "$OUT/shots"
-bazel build //App:BlueBloom >/dev/null
-ditto -x -k "$(bazel cquery --output=files //App:BlueBloom 2>/dev/null)" "$OUT/app"
+if (( $+commands[bazelisk] )); then bazel=bazelisk; else bazel=bazel; fi
+$bazel build //App:BlueBloom >/dev/null
+ditto -x -k "$($bazel cquery --output=files //App:BlueBloom 2>/dev/null)" "$OUT/app"
 APP="$OUT/app/BlueBloom.app/Contents/MacOS/BlueBloom"
 swiftc -O -o "$OUT/ocr" tools/ui/ocr.swift
 languages=(en ${(f)"$(ls tools/i18n/translations | sed 's/\.json$//')"})

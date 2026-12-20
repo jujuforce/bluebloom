@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "${0:A:h}/../.."
 OUT=$(mktemp -d)
-bazel build //App:AppLib --spawn_strategy=local --strategy=SwiftCompile=local \
+if (( $+commands[bazelisk] )); then bazel=bazelisk; else bazel=bazel; fi
+$bazel build //App:AppLib --spawn_strategy=local --strategy=SwiftCompile=local \
     --@rules_swift//swift:copt=-emit-localized-strings \
     --@rules_swift//swift:copt=-emit-localized-strings-path --@rules_swift//swift:copt="$OUT" >/dev/null
 CATALOG=App/Resources/Localizable.xcstrings

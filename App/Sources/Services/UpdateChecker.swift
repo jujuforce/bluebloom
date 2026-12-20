@@ -132,9 +132,6 @@ enum UpdateChecker {
                 return
             }
             if http.statusCode == 404 {
-                for key in [etagKey, cachedVersionKey, cachedURLKey] {
-                    defaults.removeObject(forKey: key)
-                }
                 completion(.success(nil))
                 return
             }
