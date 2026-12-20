@@ -1,0 +1,3 @@
+aptx-adaptive-linux 3ed4d6876d596aa2331acff388a40df16b30898d 2026-12-16
+https://github.com/AKS-LOGIC/aptx-adaptive-linux/tree/3ed4d6876d596aa2331acff388a40df16b30898d
+Only native/clean/src, native/clean/include, native/include/safec.h, native/clean/tests/parity.c, native/clean/tests/no_alloc.c, tests/vectors, LICENSE and LEGAL.md were copied, unmodified.
