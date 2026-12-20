@@ -29,6 +29,17 @@ Blue Bloom is a menu bar app that streams your Mac's audio to Bluetooth headphon
 - **Update checks**: optionally checks GitHub Releases once a day (can be turned off in **Settings › General**, or triggered manually from **Settings › About**).
 - Available in English, Simplified Chinese, Traditional Chinese, Japanese, Korean, German, French and Spanish.
 
+## aptX Adaptive in this fork
+
+This fork adds aptX Adaptive. The encoder is [aptx-adaptive-linux](https://github.com/AKS-LOGIC/aptx-adaptive-linux) by AKS-Logic (Prateek Mittal), copied unchanged at commit `3ed4d6876d596aa2331acff388a40df16b30898d`, the last commit under the MIT License. Its source, license and legal notes are in [`third_party/aptx-adaptive`](third_party/aptx-adaptive), described in [`third_party/README.md`](third_party/README.md).
+
+- Headphones with the first version of aptX Adaptive (R1) get it automatically. In the default codec order it comes after LDAC and before aptX HD.
+- Headphones with the newer version (R2) get it only when you pick it for them: **Preferred codec** in **Settings › Devices**, or the **Codec** row in the menu bar panel.
+- There are two bitrate choices, in **Settings › Codecs** or the streaming card's bitrate menu. **Adaptive** is high quality and lowers the bitrate while the link is busy, then raises it again. **Low latency** sends smaller packets more often at a fixed 265 kbps, to cut the delay. At 96 kHz, which only R2 offers, Low latency streams in high quality instead.
+- From the command line: `bazel-bin/CLI/bluebloom play "<name>" --codec aptx-adaptive --preset aptx-adaptive=abr` for Adaptive, or `--preset aptx-adaptive=265` for Low latency.
+
+The checks so far run without headphones. The encoder gives byte for byte the same output as upstream's reference data. The tests also check the settings sent to the headphones, the packets, the fade-in when sound starts and after a pause, the bitrate steps, and that encoding reuses the same memory while it plays. It has not been tested on any headphones yet, R1 or R2.
+
 ## Requirements
 
 - A Mac with Apple silicon or an Intel processor, running macOS 14.2 or later.
@@ -50,7 +61,7 @@ Blue Bloom is a menu bar app that streams your Mac's audio to Bluetooth headphon
 
 ### Download
 
-1. Download `BlueBloom-<version>.dmg` from [Releases](https://github.com/jonathanlu98/bluebloom/releases), open it and drag Blue Bloom to Applications.
+1. Download `BlueBloom-<version>.dmg` from [Releases](https://github.com/theaAU/bluebloom/releases), open it and drag Blue Bloom to Applications.
 2. Open Blue Bloom. It isn't signed with an Apple Developer ID yet, so macOS blocks it the first time: go to **System Settings › Privacy & Security** and click **Open Anyway**.
 3. Allow Bluetooth access, read the first-run notice, and install the Blue Bloom audio device when asked. This needs an administrator password once.
 
@@ -58,12 +69,13 @@ After each update macOS asks for Bluetooth access again, because the app isn't s
 
 ### Build from source
 
-You need Xcode 26 or later and [Bazelisk](https://github.com/bazelbuild/bazelisk) (`brew install bazelisk`).
+You need Xcode 26 or later and [mise](https://mise.jdx.dev), which installs the pinned [Bazelisk](https://github.com/bazelbuild/bazelisk).
 
 ```sh
-git clone https://github.com/jonathanlu98/bluebloom.git
+git clone https://github.com/theaAU/bluebloom.git
 cd bluebloom
-tools/install-app.sh
+mise install
+mise exec -- tools/install-app.sh
 ```
 
 `install-app.sh` builds the app, installs it to `/Applications` (replacing any copy there) and opens it.
@@ -87,8 +99,10 @@ Headphones that haven't been tested yet are very welcome: the **Headphones repor
 ## Development
 
 ```sh
-bazel build //App:BlueBloom //CLI:bluebloom
-bazel run //tools/codectest:sbc_roundtrip    # also aac_roundtrip, ldac_roundtrip
+mise run build        # the app and the command-line tool
+mise run test         # offline codec tests
+mise run codectest    # encode a test tone with every codec, no headphones needed
+mise exec -- bazelisk run //tools/codectest:sbc_roundtrip    # also aac_roundtrip, ldac_roundtrip
 ```
 
 The command-line tool `bluebloom` is mainly for development:
@@ -103,6 +117,6 @@ UI text is localized with String Catalogs. After changing it, run `zsh tools/i18
 
 ## License
 
-Blue Bloom is released under the [MIT License](LICENSE). It includes third-party code under its own licenses (Apache 2.0 and LGPL 2.1); see [`third_party/README.md`](third_party/README.md). The app shows the full notices in **Settings › About**.
+Blue Bloom is released under the [MIT License](LICENSE). It includes third-party code under its own licenses (Apache 2.0, LGPL 2.1 and MIT). See [`third_party/README.md`](third_party/README.md). The app shows the full notices in **Settings › About**.
 
 LDAC is a trademark of Sony Corporation. aptX is a trademark of Qualcomm Technologies, Inc. Bluetooth is a registered trademark of Bluetooth SIG, Inc. Other names are trademarks of their respective owners. Blue Bloom is not affiliated with, endorsed by or certified by any of them, and is provided as is, without warranty.
