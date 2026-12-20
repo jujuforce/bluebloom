@@ -127,3 +127,25 @@ cc_test(
     tags = ["exclusive"],
     deps = [":streamer_pacing_lib"],
 )
+
+# aptX Adaptive offline test: configuration bytes (R1 for the Px7 S2e, R2 when picked), RTP header, packet sizes and timestamps
+# at 48 and 96 kHz, payload equal to the vendored encoder's stream with the start mute and fade-in, the restart on START,
+# BitrateAdapter on the level ladder, MTU refusals, and no allocation on the encode path (counted on every malloc zone).
+# bazel test //tools/codectest:aptx_adaptive_stream or bazel run. Exit code is 0 when everything passes.
+# -ObjC keeps the codec classes, which register themselves in +load
+objc_library(
+    name = "aptx_adaptive_stream_lib",
+    testonly = True,
+    srcs = ["aptx_adaptive_stream.m"],
+    linkopts = ["-ObjC"],
+    deps = [
+        "//Engine",
+        "//third_party/aptx-adaptive:encoder",
+    ],
+)
+
+cc_test(
+    name = "aptx_adaptive_stream",
+    size = "small",
+    deps = [":aptx_adaptive_stream_lib"],
+)
