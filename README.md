@@ -8,7 +8,7 @@
 
 <p align="center"><b>English</b> · <a href="README.zh-Hans.md">简体中文</a></p>
 
-Blue Bloom is a menu bar app that streams your Mac's audio to Bluetooth headphones with the best codec they support: **LDAC, aptX HD, aptX, AAC or SBC**. On its own, macOS only uses AAC or SBC.
+Blue Bloom is a menu bar app that streams your Mac's audio to Bluetooth headphones with the best codec they support: **LDAC, aptX Adaptive, aptX HD, aptX, AAC or SBC**. On its own, macOS only uses AAC or SBC.
 
 <p align="center">
   <picture>
@@ -19,8 +19,8 @@ Blue Bloom is a menu bar app that streams your Mac's audio to Bluetooth headphon
 
 ## Features
 
-- **Better codecs**: LDAC up to 96 kHz / 24-bit (330, 660 or 990 kbps), aptX HD (24-bit), aptX, AAC up to 320 kbps, and SBC including SBC XQ (dual channel, about 500 kbps).
-- **Adaptive bitrate**: when the Bluetooth link gets congested, LDAC, SBC and AAC step down and come back up once it clears.
+- **Better codecs**: LDAC up to 96 kHz / 24-bit (330, 660 or 990 kbps), aptX Adaptive (24-bit, 265 to 427 kbps), aptX HD (24-bit), aptX, AAC up to 320 kbps, and SBC including SBC XQ (dual channel, about 500 kbps).
+- **Adaptive bitrate**: when the Bluetooth link gets congested, LDAC, aptX Adaptive, SBC and AAC step down and come back up once it clears.
 - **Wi-Fi coexistence**: detects 2.4 GHz Wi-Fi and adapts packet size and bitrate recovery automatically, plus an optional **Pause AirDrop and AirPlay while streaming** toggle in **Settings › Advanced › Wi-Fi Interference** to prevent AWDL dropouts on Macs with shared Wi-Fi and Bluetooth radios.
 - **Sample rate that follows your music**: while Apple Music plays, Blue Bloom aims for the track's sample rate (within what the codec supports); otherwise it follows the output device. When a player sets the device to a rate the codec doesn't take (Roon in exclusive mode playing a 96 kHz album into aptX headphones, say), Blue Bloom converts it to the nearest rate the codec does take.
 - **Volume and buttons**: the Mac volume drives the headphones' own amplifier (AVRCP absolute volume), and the headphones' play, pause and skip buttons control the Mac.
@@ -38,7 +38,16 @@ This fork adds aptX Adaptive. The encoder is [aptx-adaptive-linux](https://githu
 - There are two bitrate choices, in **Settings › Codecs** or the streaming card's bitrate menu. **Adaptive** is high quality and lowers the bitrate while the link is busy, then raises it again. **Low latency** sends smaller packets more often at a fixed 265 kbps, to cut the delay. At 96 kHz, which only R2 offers, Low latency streams in high quality instead.
 - From the command line: `bazel-bin/CLI/bluebloom play "<name>" --codec aptx-adaptive --preset aptx-adaptive=abr` for Adaptive, or `--preset aptx-adaptive=265` for Low latency.
 
-The checks so far run without headphones. The encoder gives byte for byte the same output as upstream's reference data. The tests also check the settings sent to the headphones, the packets, the fade-in when sound starts and after a pause, the bitrate steps, and that encoding reuses the same memory while it plays. It has not been tested on any headphones yet, R1 or R2.
+The offline tests run without headphones. The encoder gives byte for byte the same output as upstream's reference data. The tests also check the settings sent to the headphones, the packets, the fade-in when sound starts and after a pause, the bitrate steps, and that encoding reuses the same memory while it plays.
+
+Tested on a Bowers & Wilkins Px7 S2e (R1) with a Mac Studio on macOS 27.2.1:
+
+- **Adaptive** played cleanly for 7.5 minutes. The headphones reported a 200 ms playback delay. The bitrate dropped as low as 318 kbps when the link got busy and climbed back to 427 kbps one step every 8 seconds once it cleared.
+- **Low latency** played cleanly for 6.5 minutes at 265 kbps, with an 80 ms playback delay.
+- Switching between the two while playing fades out, goes quiet for just under a second and fades back in, without reconnecting. Switching back within about a second also works.
+- After a pause, playback starts again with a fade-in.
+
+R2 headphones have not been tested.
 
 ## Requirements
 
