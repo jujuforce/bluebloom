@@ -899,9 +899,8 @@ static const int kMaxAttempts = 3;
         if (samples[start].seconds >= to) break;
         if (end < start) end = start;
         while (end + 1 < count && samples[end + 1].seconds <= samples[start].seconds + window) end++;
-        // A window must be covered by samples to the end, or the rate would be over a shorter stretch
-        if (end + 1 >= count) break;
-        double frames = (double)(samples[end].encodedFrames - samples[start].encodedFrames);
+        uint64_t before = start ? samples[start - 1].encodedFrames : 0;
+        double frames = (double)(samples[end].encodedFrames - before);
         highest = MAX(highest, frames / (window * _rate));
     }
     return highest;
@@ -1378,6 +1377,33 @@ static void CheckIntermittent(Scenario *s, double firstBurstAt, NSUInteger maxUp
 // Checks of the unit tests below; each counts its failures in a local `failures`
 #define EXPECT(condition, ...) do { BOOL ok_ = (condition); failures += !ok_; \
     printf("  [%s] %s\n", ok_ ? "PASS" : "FAIL", [NSString stringWithFormat:__VA_ARGS__].UTF8String); } while (0)
+
+static void CheckLowLatencyRecovery(Scenario *s, double releaseAt, double minimumBacklog) {
+    double backlog = [s queuedSecondsFrom:releaseAt];
+    [s check:backlog > minimumBacklog && s.captureDropped == 0 format:@"%.0f ms of sound queued at release, %llu frames dropped",
+        backlog * 1000, s.captureDropped];
+    double tail = [s drainedFrom:releaseAt to:INFINITY queuedAtMost:0.036];
+    double caughtUp = [s drainedFrom:releaseAt to:INFINITY queuedAtMost:0.020];
+    double pace = [s encodeRateFrom:tail to:caughtUp];
+    [s check:tail > 0 && pace > 1.09 && pace < 1.20 format:@"catching up from 36 to 20 ms queued (%.3fx)", pace];
+    double burst = [s maxEncodeRateFrom:releaseAt to:INFINITY window:0.01] * 10;
+    [s check:burst <= 24 format:@"largest burst %.1f ms within 10 ms <= 24 ms", burst];
+}
+
+static int TestBurstWindow(void) {
+    int failures = 0;
+    Scenario *s = [Scenario new];
+    s.rate = 48000;
+    EncodeSample samples[25];
+    for (int i = 0; i < 25; i++) {
+        samples[i] = (EncodeSample){ (i < 12 ? 0 : 0.1) + i * 0.0005, (i + 1) * 96, 0 };
+    }
+    s.timeline = [NSData dataWithBytes:samples length:sizeof samples];
+    long first = lround([s maxEncodeRateFrom:0 to:0.1 window:0.01] * 10);
+    long last = lround([s maxEncodeRateFrom:0.1 to:INFINITY window:0.01] * 10);
+    EXPECT(first == 24 && last == 26, @"burst-window: 12 and 13 two-ms calls count as 24 and 26 ms (%ld, %ld)", first, last);
+    return failures;
+}
 
 // SystemAudioSource chunkFrames: convergence, clamping, falling back, window reset on rate change, kept across dropBacklog
 static int TestChunkEstimator(void) {
@@ -3680,6 +3706,117 @@ static int Report(Scenario *s) {
     return s.failures;
 }
 
+@interface PacingCapture : SignalingCaptureSource
+@property (nonatomic) NSUInteger chunkQueries;
+@end
+
+@implementation PacingCapture
+- (size_t)chunkFrames {
+    _chunkQueries++;
+    return [super chunkFrames];
+}
+@end
+
+@interface PacingEncoder : RecordingEncoder
+@property (nonatomic, readonly) NSUInteger mostQueries;
+@end
+
+@implementation PacingEncoder
+- (void)tickAdaptiveBitrate:(double)dt queueDepth:(NSUInteger)depth {
+    PacingCapture *capture = (PacingCapture *)_capture;
+    _mostQueries = MAX(_mostQueries, capture.chunkQueries);
+    capture.chunkQueries = 0;
+    [super tickAdaptiveBitrate:dt queueDepth:depth];
+}
+@end
+
+static int TestLowLatencyTransitions(void) {
+    A2DPCodec *codec = [A2DPCodec codecWithID:@"aptx-adaptive"];
+    CodecOptions *options = [CodecOptions new];
+    options.deviceAddress = @"test/ll-transitions";
+    CodecConfiguration *hq = [codec configurationForCapability:codec.fullCapabilityElement sampleRate:48000 options:options];
+    options.presets = @{codec.identifier: @1};
+    CodecConfiguration *ll = [codec configurationForCapability:codec.fullCapabilityElement sampleRate:48000 options:options];
+    PacingCapture *capture = (id)MakeCaptureSourceOfClass(PacingCapture.class, 48000);
+    [capture setValue:@YES forKey:@"pollMode"];
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) {
+        printf("  [FAIL] transition socketpair: errno %d\n", errno);
+        return 1;
+    }
+    L2CAPSocket *socket = [[L2CAPSocket alloc] initWithFD:fds[0] outMTU:895];
+    LinkReader *reader = [[LinkReader alloc] initWithFD:fds[1] kbps:kHealthyKbps];
+    [reader start];
+    MediaStreamer *streamer = nil;
+    int failures = 0;
+    for (int restart = 0; restart < 2; restart++) {
+        NSString *error = nil;
+        id<A2DPEncoder> inner = [codec encoderForConfiguration:restart ? ll : hq outMTU:895 options:options error:&error];
+        if (!inner) {
+            printf("  [FAIL] transition encoder: %s\n", error.UTF8String ?: "unavailable");
+            failures++;
+            break;
+        }
+        PacingEncoder *encoder = [[PacingEncoder alloc] initWithEncoder:inner];
+        if (restart) {
+            if (![streamer replaceEncoderWith:^id<A2DPEncoder> { return encoder; }]) {
+                printf("  [FAIL] could not replace the paused encoder\n");
+                failures++;
+                break;
+            }
+        } else {
+            streamer = [[MediaStreamer alloc] initWithSocket:socket rate:48000 source:capture encoder:encoder label:@"transitions"];
+        }
+        Scenario *s = [Scenario new];
+        s.name = restart ? @"HQ to LL on restart" : @"HQ to LL live";
+        s.rate = 48000;
+        s.startKbps = inner.bitrateKbps;
+        capture.lowLatencyPolling = restart;
+        [capture dropBacklog];
+        capture.lowPower = NO;
+        encoder->_capture = capture;
+        encoder->_capturedAtStart = capture.capturedFrames;
+        encoder->_droppedAtStart = capture.droppedFrames;
+        BurstProducer *producer = [[BurstProducer alloc] initWithSource:capture rate:48000 chunk:480];
+        producer.signalsData = YES;
+        uint64_t origin = mach_absolute_time();
+        encoder->_origin = origin;
+        [streamer start];
+        [producer start];
+        if (!restart) {
+            mach_wait_until(origin + BBSecondsToTicks(0.1));
+            [s check:[streamer applyConfiguration:ll] format:@"live switch accepted"];
+            capture.lowLatencyPolling = YES;
+        }
+        double releaseAt = restart ? 0.84 : 0.75;
+        mach_wait_until(origin + BBSecondsToTicks(0.6));
+        [reader setKbps:0];
+        mach_wait_until(origin + BBSecondsToTicks(releaseAt));
+        [reader setKbps:kHealthyKbps];
+        mach_wait_until(origin + BBSecondsToTicks(3.4));
+        if (!restart) {
+            [s check:[streamer applyConfiguration:hq] format:@"back to HQ before suspension"];
+            capture.lowLatencyPolling = NO;
+        }
+        [streamer pause];
+        [producer stop];
+        capture.lowPower = YES;
+        s.timeline = encoder->_timeline;
+        s.transitions = encoder->_transitions;
+        s.captureDropped = capture.droppedFrames - encoder->_droppedAtStart;
+        double kbps = [s minKbpsFrom:0.6 to:releaseAt];
+        [s check:kbps == 265 format:@"low latency at %.0f kbps", kbps];
+        [s check:encoder.mostQueries > 0 && encoder.mostQueries <= 2
+          format:@"at most two chunk estimates per pump (max %lu over %llu ticks)", (unsigned long)encoder.mostQueries, encoder->_abrTicks];
+        CheckLowLatencyRecovery(s, releaseAt, restart ? 0.18 : 0.10);
+        failures += Report(s);
+    }
+    [reader stop];
+    [socket close];
+    close(fds[1]);
+    return failures;
+}
+
 // Adaptive bitrate recovery as a test needs it, whatever the host: A2DPSlowRecoveryCached() is on with the slow-abr experiment
 // (which the host's defaults may have on), Wi-Fi on 2.4 GHz or a Bluetooth LE pointer. This test never queries Wi-Fi or runs
 // a HID census, so those two caches must read NO (A2DPWiFiOn24GHzCached never queries CoreWLAN itself); the experiment is
@@ -3706,6 +3843,9 @@ int main(void) {
         NSDictionary<NSString *, id> *storedExperiments = [[NSUserDefaults standardUserDefaults] dictionaryWithValuesForKeys:experimentKeys];
         printf("environment\n");
         failures += SetSlowRecovery(NO);
+        const char *only = getenv("STREAMER_TEST_ONLY");
+        if (!only || [@"burst-window" containsString:@(only)]) failures += TestBurstWindow();
+        if (!only || [@"aptx-adaptive-ll-transitions" containsString:@(only)]) failures += TestLowLatencyTransitions();
         if (!getenv("STREAMER_TEST_ONLY")) {
             failures += TestChunkEstimator() + TestOverflowTrim() + TestUpsampledChunks() + TestWallClockAbr() + TestLdacDeadband() +
                         TestLdacSlowRecovery() + TestShortPacketMTU() + TestMediaThreadLifecycle() + TestPutS24BitExact() + TestPartialWrite() +
@@ -3811,15 +3951,7 @@ int main(void) {
         resume.preset = @1;
         resume.verify = ^(Scenario *s) {
             CheckCommon(s);
-            double backlog = [s queuedSecondsFrom:0.15];
-            [s check:backlog > 0.10 && s.captureDropped == 0 format:@"%.0f ms of sound queued at restart, %llu frames dropped",
-                backlog * 1000, s.captureDropped];
-            double tail = [s drainedFrom:0.15 to:INFINITY queuedAtMost:0.036];
-            double caughtUp = [s drainedFrom:0.15 to:INFINITY queuedAtMost:0.020];
-            double pace = [s encodeRateFrom:tail to:caughtUp];
-            [s check:tail > 0 && pace > 1.09 && pace < 1.20 format:@"catching up from 36 to 20 ms queued (%.3fx)", pace];
-            double burst = [s maxEncodeRateFrom:0.15 to:INFINITY window:0.01] * 10;
-            [s check:burst <= 24 format:@"largest burst %.1f ms within 10 ms <= 24 ms", burst];
+            CheckLowLatencyRecovery(s, 0.15, 0.10);
         };
         [group1 addObject:resume];
         // The link stops dead for 2 s (shorter than the 3 s stall report) and stays stopped: adaptive bitrate keeps stepping
@@ -3946,7 +4078,6 @@ int main(void) {
             }
         }
 
-        const char *only = getenv("STREAMER_TEST_ONLY");
         if (!only || [@"capture-cadence" containsString:@(only)]) failures += TestCaptureCadence();
         for (NSString *key in experimentKeys) {
             id stored = storedExperiments[key];
