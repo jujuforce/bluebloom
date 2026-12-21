@@ -79,6 +79,7 @@
 static const uint16_t kOutMTU = 1021;
 // A link that comfortably carries LDAC 990 kbps (with RTP overhead about 1010 kbps)
 static const double kHealthyKbps = 1500;
+static const double kAirDropKbps = 600;
 
 static double Seconds(uint64_t ticks) { return BBTicksToSeconds(ticks); }
 
@@ -400,6 +401,8 @@ static BOOL OnMediaThread(void) {
 @property (nonatomic, readonly) uint64_t packets;
 @property (nonatomic, readonly) uint64_t queuedBytes;
 @property (nonatomic, readonly) double queuedCapacityBits;
+@property (nonatomic, readonly) uint64_t airDropQueuedBytes;
+@property (nonatomic, readonly) double airDropQueuedSeconds;
 @end
 
 @implementation LinkReader {
@@ -495,6 +498,10 @@ static BOOL OnMediaThread(void) {
         if (ready < freeAt) {
             _queuedBytes += count;
             _queuedCapacityBits += (finish - freeAt) * kbps * 1000;
+            if (kbps == kAirDropKbps) {
+                _airDropQueuedBytes += count;
+                _airDropQueuedSeconds += finish - freeAt;
+            }
         }
         freeAt = finish;
     }
@@ -714,6 +721,8 @@ static const int kMaxAttempts = 3;
 @property (nonatomic) double p99GapMs;
 @property (nonatomic) uint64_t queuedBytes;
 @property (nonatomic) double queuedCapacityBits;
+@property (nonatomic) uint64_t airDropQueuedBytes;
+@property (nonatomic) double airDropQueuedSeconds;
 @property (nonatomic) unsigned long long packets;
 @property (nonatomic) unsigned long long blocked;
 @property (nonatomic) double audioSeconds;  // encoded (taken from the source)
@@ -1117,6 +1126,8 @@ static const int kMaxAttempts = 3;
     _p99GapMs = reader.p99GapMs;
     _queuedBytes = reader.queuedBytes;
     _queuedCapacityBits = reader.queuedCapacityBits;
+    _airDropQueuedBytes = reader.airDropQueuedBytes;
+    _airDropQueuedSeconds = reader.airDropQueuedSeconds;
     _captureDropped = capture.droppedFrames;
     _chunkEstimate = [capture respondsToSelector:@selector(chunkFrames)] ? capture.chunkFrames : 0;
     _finishedAt = atomic_load(&_finishedAtTime);
@@ -1258,6 +1269,10 @@ static void CheckThrottled(Scenario *s, double throttleAt, double releaseAt) {
     [s check:s.queuedBytes > 0 && (uint64_t)llround(s.queuedCapacityBits) == s.queuedBytes * 8
       format:@"back-to-back packets use the configured link speed (%llu bits in %.0f bits of airtime)",
         s.queuedBytes * 8, s.queuedCapacityBits];
+    double throttleBits = s.airDropQueuedSeconds * kAirDropKbps * 1000;
+    [s check:s.airDropQueuedBytes > 0 && (uint64_t)llround(throttleBits) == s.airDropQueuedBytes * 8
+      format:@"back-to-back packets during the %.0f kbps throttle (%llu bits in %.0f bits of airtime)",
+        kAirDropKbps, s.airDropQueuedBytes * 8, throttleBits];
     double chunkSeconds = (double)s.chunk / s.rate;
     [s check:[s dropsFrom:0 to:throttleAt] == 0 format:@"no bitrate drop before the throttle"];
     double lowAt = [s firstTimeFrom:throttleAt kbpsAtLeast:0 atMost:492];
@@ -3837,7 +3852,7 @@ int main(void) {
         catchUp.stallLimitMs = 25;
         // About what the link carries while AirDrop scans (75% BLE scan duty): 660 kbps does not fit, 492 kbps does
         const double throttleAt = 4, throttleUntil = 12;
-        NSArray *airdrop = @[@[@0, @(kHealthyKbps)], @[@(throttleAt), @600], @[@(throttleUntil), @(kHealthyKbps)]];
+        NSArray *airdrop = @[@[@0, @(kHealthyKbps)], @[@(throttleAt), @(kAirDropKbps)], @[@(throttleUntil), @(kHealthyKbps)]];
         Scenario *throttled = [Scenario capture:@"ldac-48k-2400-airdrop" codec:CodecIDLDAC rate:48000 chunk:2400 seconds:13 link:airdrop];
         throttled.verify = ^(Scenario *s) { CheckThrottled(s, throttleAt, throttleUntil); };
         throttled.stallLimitMs = 25;
