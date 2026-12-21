@@ -398,6 +398,8 @@ static BOOL OnMediaThread(void) {
 @property (nonatomic, readonly) double maxGapMs;
 @property (nonatomic, readonly) double p99GapMs;
 @property (nonatomic, readonly) uint64_t packets;
+@property (nonatomic, readonly) uint64_t queuedBytes;
+@property (nonatomic, readonly) double queuedCapacityBits;
 @end
 
 @implementation LinkReader {
@@ -458,6 +460,7 @@ static BOOL OnMediaThread(void) {
     uint64_t last = 0;
     uint64_t epoch = mach_absolute_time();
     uint32_t random = 0x2545F491;
+    double freeAt = 0;
     while (!atomic_load(&_stop)) {
         // 0 kbps: the link carries nothing (the packet already written waits in the socket)
         if (atomic_load(&_kbps) <= 0) {
@@ -466,6 +469,10 @@ static BOOL OnMediaThread(void) {
         }
         struct pollfd p = { .fd = _fd, .events = POLLIN };
         if (poll(&p, 1, 20) <= 0) continue;
+        double ready = SecondsSince(epoch);
+        if (ready < freeAt) mach_wait_until(epoch + BBSecondsToTicks(freeAt));
+        double kbps = atomic_load(&_kbps);
+        if (kbps <= 0) continue;
         ssize_t count = recv(_fd, buffer, sizeof buffer, 0);
         if (count <= 0) break;
         uint64_t now = mach_absolute_time();
@@ -477,14 +484,19 @@ static BOOL OnMediaThread(void) {
         _packets++;
         _maxPacketBytes = MAX(_maxPacketBytes, (size_t)count);
         // Airtime at the current link throughput; the next packet waits in the socket meanwhile
-        double airtime = (double)count * 8 / (atomic_load(&_kbps) * 1000);
-        double start = Seconds(now - epoch);
+        double airtime = (double)count * 8 / (kbps * 1000);
+        double start = MAX(ready, freeAt);
         if (_stallFraction > 0) {
             random = random * 1664525 + 1013904223;
             if ((random >> 8) / (double)(1 << 24) < _stallFraction) start += 0.002 + 0.003 * ((random & 0xFF) / 255.0);
         }
         if (_holes.count) start = [self freeStartFrom:start airtime:airtime];
-        mach_wait_until(epoch + BBSecondsToTicks(start + airtime));
+        double finish = start + airtime;
+        if (ready < freeAt) {
+            _queuedBytes += count;
+            _queuedCapacityBits += (finish - freeAt) * kbps * 1000;
+        }
+        freeAt = finish;
     }
     dispatch_semaphore_signal(_done);
 }
@@ -700,6 +712,8 @@ static const int kMaxAttempts = 3;
 @property (nonatomic) NSUInteger maxDepth;
 @property (nonatomic) double maxGapMs;
 @property (nonatomic) double p99GapMs;
+@property (nonatomic) uint64_t queuedBytes;
+@property (nonatomic) double queuedCapacityBits;
 @property (nonatomic) unsigned long long packets;
 @property (nonatomic) unsigned long long blocked;
 @property (nonatomic) double audioSeconds;  // encoded (taken from the source)
@@ -1101,6 +1115,8 @@ static const int kMaxAttempts = 3;
     _maxGapMs = reader.maxGapMs;
     _maxPacketBytes = reader.maxPacketBytes;
     _p99GapMs = reader.p99GapMs;
+    _queuedBytes = reader.queuedBytes;
+    _queuedCapacityBits = reader.queuedCapacityBits;
     _captureDropped = capture.droppedFrames;
     _chunkEstimate = [capture respondsToSelector:@selector(chunkFrames)] ? capture.chunkFrames : 0;
     _finishedAt = atomic_load(&_finishedAtTime);
@@ -1239,6 +1255,9 @@ static void CheckCatchUp(Scenario *s, double holdAt, double releaseAt) {
 // congesting the link again: no further step down, no new backlog, nothing dropped
 static void CheckThrottled(Scenario *s, double throttleAt, double releaseAt) {
     CheckCommon(s);
+    [s check:s.queuedBytes > 0 && (uint64_t)llround(s.queuedCapacityBits) == s.queuedBytes * 8
+      format:@"back-to-back packets use the configured link speed (%llu bits in %.0f bits of airtime)",
+        s.queuedBytes * 8, s.queuedCapacityBits];
     double chunkSeconds = (double)s.chunk / s.rate;
     [s check:[s dropsFrom:0 to:throttleAt] == 0 format:@"no bitrate drop before the throttle"];
     double lowAt = [s firstTimeFrom:throttleAt kbpsAtLeast:0 atMost:492];
