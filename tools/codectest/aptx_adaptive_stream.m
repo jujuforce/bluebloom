@@ -2,8 +2,8 @@
 // the Px7 S2e (R1) and for R2 headsets, the sample rates offered, RTP header, packet sizes and timestamps for R1 and R2 at 48 and
 // 96 kHz, payload bytes equal to the vendored encoder's own stream fed the same PCM, a fresh stream after streamWillStart,
 // BitrateAdapter moving the level ladder (with slow recovery pinned off) and braceFor:, the start level following a saved
-// lockout, applyConfiguration: in place for the same rate and R level, the HQ and LL switch in place (reset
-// at the first packet boundary, reversal, level hold, a restart during a switch), SUSPEND and START through MediaStreamer on a
+// lockout, applyConfiguration: in place for the same rate and R level, the HQ and LL switch in place (fade-out, silence, reset
+// at a packet boundary, fade-in, reversal, level hold, a restart during a switch), SUSPEND and START through MediaStreamer on a
 // socket that holds a packet back (after START the headset gets the restarted stream first, except the rest of a packet already
 // partly written, while classic aptX carries its held-back packet across), MTU refusals, and no allocation on the encode
 // path, also across a whole switch: the malloc-family entries of every malloc zone are swapped for counters that count only on
@@ -38,6 +38,7 @@
 static CodecID const kAptxAdaptive = @"aptx-adaptive";
 static const NSInteger kAdaptive = 0;
 static const NSInteger kLowLatency = 1;
+static const uint32_t kFade = 480;
 
 static int gFailures;
 static NSMutableArray<NSString *> *gLog;
@@ -125,8 +126,19 @@ static void ToneFill(Tone *tone, size_t frames, uint8_t *bytes, int32_t *values)
     tone->frame += frames;
 }
 
+static double FadeGain(uint64_t j) {
+    return 0.5 * (1.0 - cos(M_PI * (double)(j + 1) / (double)(kFade + 1)));
+}
+
+static double SwitchGain(uint64_t f, uint64_t at, uint64_t reset) {
+    if (f < at) return 1;
+    if (f < at + kFade) return FadeGain(kFade - 1 - (f - at));
+    if (f < reset + 960) return 0;
+    return f < reset + 960 + kFade ? FadeGain(f - reset - 960) : 1;
+}
+
 typedef struct {
-    size_t call;
+    uint64_t frame;
     struct aptx_config config;
     uint8_t level;
 } ModelReset;
@@ -134,7 +146,8 @@ typedef struct {
 typedef struct {
     struct aptx_stream *stream;
     size_t budget;
-    size_t call;
+    double (^gain)(uint64_t frame);
+    uint64_t frame;
     BOOL boundary;
     ModelReset resets[2];
     size_t resetCount, nextReset;
@@ -142,27 +155,32 @@ typedef struct {
 
 static Model ModelOpen(struct aptx_config config, uint16_t mtu, uint8_t level) {
     size_t budget = aptx_packet_budget(mtu - 4);
-    Model model = { aptx_stream_new(config, budget), budget, 0, YES };
+    Model model = { aptx_stream_new(config, budget), budget, nil, 0, YES };
     if (model.stream && level && aptx_stream_request_level(model.stream, level)) aptx_stream_apply_level_now(model.stream);
     return model;
 }
 
-static void ModelAddReset(Model *model, size_t call, struct aptx_config config, uint8_t level) {
-    model->resets[model->resetCount++] = (ModelReset){ call, config, level };
+static void ModelAddReset(Model *model, uint64_t frame, struct aptx_config config, uint8_t level) {
+    model->resets[model->resetCount++] = (ModelReset){ frame, config, level };
 }
 
 static NSData *ModelPush(Model *model, const int32_t *pcm, size_t frames) {
-    if (model->nextReset < model->resetCount && model->call >= model->resets[model->nextReset].call && model->boundary) {
+    if (model->nextReset < model->resetCount && model->frame >= model->resets[model->nextReset].frame && model->boundary) {
         ModelReset reset = model->resets[model->nextReset++];
         struct aptx_row row;
         aptx_table_row_for(reset.config, model->budget, &row);
         aptx_stream_reset(model->stream, reset.config, row);
         if (reset.level && aptx_stream_request_level(model->stream, reset.level)) aptx_stream_apply_level_now(model->stream);
     }
-    model->call++;
+    int32_t block[2 * 192];
+    for (size_t f = 0; f < frames; f++) {
+        double g = model->gain ? model->gain(model->frame + f) : 1;
+        for (int c = 0; c < 2; c++) block[f * 2 + c] = g == 1 ? pcm[f * 2 + c] : (int32_t)((double)pcm[f * 2 + c] * g);
+    }
+    model->frame += frames;
     uint8_t out[APTX_CLEAN_MAX_PACKET];
     size_t written = 0;
-    if (aptx_stream_push(model->stream, pcm, frames * 2, out, sizeof out, &written) != APTX_OK) return nil;
+    if (aptx_stream_push(model->stream, block, frames * 2, out, sizeof out, &written) != APTX_OK) return nil;
     model->boundary = written > 0;
     return written ? [NSData dataWithBytes:out length:written] : nil;
 }
@@ -552,6 +570,7 @@ typedef struct {
     size_t toLength;
     uint32_t toTimestamp, toSSRC;
     uint8_t toLevel;
+    uint8_t fromLevel;
 } SwitchCase;
 
 static void CheckSwitch(SwitchCase c, size_t startCall, NSString *address) {
@@ -569,8 +588,12 @@ static void CheckSwitch(SwitchCase c, size_t startCall, NSString *address) {
     struct aptx_config toConfig = fromConfig;
     toConfig.profile = fromProfile == APTX_PROFILE_HQ ? APTX_PROFILE_LL : APTX_PROFILE_HQ;
     size_t frames = encoder.framesPerCall;
-    Model model = ModelOpen(fromConfig, 895, 0);
-    ModelAddReset(&model, startCall, toConfig, c.toLevel);
+    uint64_t at = startCall * frames, earliest = at + kFade + MAX(672u, c.fromTimestamp);
+    uint64_t resetFrame = (earliest + c.fromTimestamp - 1) / c.fromTimestamp * c.fromTimestamp;
+    if (c.fromLevel == 2) [encoder tickAdaptiveBitrate:0.6 queueDepth:3];
+    Model model = ModelOpen(fromConfig, 895, c.fromLevel);
+    model.gain = ^double(uint64_t f) { return SwitchGain(f, at, resetFrame); };
+    ModelAddReset(&model, resetFrame, toConfig, c.toLevel);
     __block BOOL applied = NO;
     Tone tone = { c.rate, 0 };
     size_t calls = startCall + (size_t)(c.rate * 1.5 / frames);
@@ -579,17 +602,20 @@ static void CheckSwitch(SwitchCase c, size_t startCall, NSString *address) {
     });
     aptx_stream_free(model.stream);
     size_t first = FirstWithSSRC(trace, 0, c.toSSRC);
-    size_t resetCall = first ? trace.packets[first - 1].call + 1 : 0;
+    uint64_t boundary = first ? (trace.packets[first - 1].call + 1) * frames : 0;
     Check(applied && !trace.error && trace.mismatches == 0 && trace.count > 0,
-          @"%@: original PCM with a reset at the first packet boundary from call %zu (%zu mismatches, %zu packets)%@", c.name,
-          startCall, trace.mismatches, trace.count,
+          @"%@: 10 ms fade-out, a silent old packet, 20 ms of silence after reset and 10 ms fade-in (%zu mismatches, %zu packets)%@",
+          c.name, trace.mismatches, trace.count,
           trace.error ? [@", error: " stringByAppendingString:trace.error] : @"");
-    Check(resetCall >= startCall && (first < 2 || trace.packets[first - 2].call + 1 < startCall) &&
+    Check(first >= 2 && first < trace.count && boundary == resetFrame &&
+          (trace.packets[first - 2].call + 1) * frames >= at + kFade &&
           AllPackets(trace, 0, first, c.fromLength, c.fromTimestamp, c.fromSSRC) &&
           AllPackets(trace, first, trace.count, c.toLength, c.toTimestamp, c.toSSRC),
-          @"%@: %zu-byte packets with timestamp 0x%04X and SSRC 0x%02X up to the reset, from call %zu (reset point call %zu) %zu-byte packets "
-          @"with timestamp 0x%04X and SSRC 0x%02X", c.name, c.fromLength, c.fromTimestamp, c.fromSSRC,
-          first < trace.count ? trace.packets[first].call : 0, resetCall, c.toLength, c.toTimestamp, c.toSSRC);
+          @"%@: call %zu, reset at call %llu (expected %llu)", c.name, startCall, boundary / frames, resetFrame / frames);
+    if (boundary == resetFrame && !trace.mismatches) {
+        printf("    %.1f ms silent before reset, %.1f ms including both fades\n",
+               (boundary - at - kFade) / 48.0, (boundary - at + 960 + kFade) / 48.0);
+    }
     size_t period = (MAX(c.fromTimestamp, c.toTimestamp) + frames - 1) / frames;
     Check(trace.sequenceContinuous && trace.packets[0].sequence == 0xFF00 && trace.longestGap <= period,
           @"%@: sequence numbers count on through the switch with no gap, and packets keep flowing (at most %zu calls without one, "
@@ -612,6 +638,14 @@ static void TestSwitch(void) {
                 200, @"00:00:00:00:01:04");
     CheckSwitch((SwitchCase){ @"R1 early high quality to low latency", Px7Caps(), 48000, NO, kAdaptive, 668, 0x2A0, 0xA3, 360, 0x1E0, 0xA1, 0 },
                 5, @"00:00:00:00:01:05");
+    CheckSwitch((SwitchCase){ @"R1 aligned high quality to low latency", Px7Caps(), 48000, NO, kAdaptive, 668, 0x2A0, 0xA3, 360, 0x1E0, 0xA1, 0 },
+                198, @"00:00:00:00:01:06");
+    CheckSwitch((SwitchCase){ @"R2 aligned high quality to low latency", R2Caps(0xD1), 48000, YES, kAdaptive, 668, 0x390, 0xA3, 360, 0x1E0, 0xA1, 0 },
+                199, @"00:00:00:00:01:07");
+    CheckSwitch((SwitchCase){ @"R1 level 2 to low latency", Px7Caps(), 48000, NO, kAdaptive, 668, 768, 0xA3, 360, 0x1E0, 0xA1, 0, 2 },
+                200, @"00:00:00:00:01:08");
+    CheckSwitch((SwitchCase){ @"R2 level 2 to low latency", R2Caps(0xD1), 48000, YES, kAdaptive, 668, 1200, 0xA3, 360, 0x1E0, 0xA1, 0, 2 },
+                200, @"00:00:00:00:01:09");
 }
 
 // An R1 48 kHz encoder and a model of its stream, with both presets' configurations
@@ -635,43 +669,117 @@ static Session OpenSession(NSInteger preset, NSString *address) {
     return s;
 }
 
-static BOOL ThreeRuns(Trace trace, size_t back) {
+static BOOL ThreeRuns(Trace trace, size_t back, size_t *second) {
     size_t ll = FirstWithSSRC(trace, 0, 0xA1);
-    size_t second = FirstWithSSRC(trace, ll, 0xA3);
-    return AllPackets(trace, 0, ll, 668, 0x2A0, 0xA3) && AllPackets(trace, ll, second, 360, 0x1E0, 0xA1) &&
-           AllPackets(trace, second, trace.count, 668, 0x2A0, 0xA3) && trace.packets[second].call >= back;
+    *second = FirstWithSSRC(trace, ll, 0xA3);
+    return AllPackets(trace, 0, ll, 668, 0x2A0, 0xA3) && AllPackets(trace, ll, *second, 360, 0x1E0, 0xA1) &&
+           AllPackets(trace, *second, trace.count, 668, 0x2A0, 0xA3) && trace.packets[*second].call >= back;
 }
 
 static void TestReversal(void) {
     printf("switch reversal\n");
-    struct { size_t at, back; BOOL cancelled; } cases[] = {
-        { 1, 2, YES }, { 200, 200, YES }, { 7, 8, NO }, { 200, 220, NO }, { 200, 271, NO }, { 200, 450, NO }, { 200, 720, NO }
+    uint64_t at = 200 * 96;
+
+    Session s = OpenSession(kAdaptive, @"00:00:00:00:02:01");
+    uint64_t back = at + 2 * 96;
+    s.model.gain = ^double(uint64_t f) {
+        if (f < at || f > back + 192) return 1;
+        if (f < back) return FadeGain(kFade - 1 - (f - at));
+        return FadeGain(kFade - 1 - 192 + (f - back));
     };
-    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-        Session s = OpenSession(kAdaptive, nil);
-        size_t at = cases[i].at, back = cases[i].back;
-        if (!cases[i].cancelled) {
-            ModelAddReset(&s.model, at, kR1LL, 0);
-            ModelAddReset(&s.model, back, kR1HQ, 3);
-        }
-        __block BOOL applied = YES;
-        Trace trace = Drive(s.encoder, &s.tone, back + 600, &s.model, ^(size_t call) {
-            if (call == at) applied = applied && [s.encoder applyConfiguration:s.ll];
-            if (call == back) applied = applied && [s.encoder applyConfiguration:s.hq];
-        });
-        aptx_stream_free(s.model.stream);
-        BOOL runs = cases[i].cancelled ? AllPackets(trace, 0, trace.count, 668, 0x2A0, 0xA3) : ThreeRuns(trace, back);
-        Check(applied && !trace.error && trace.mismatches == 0 && runs && trace.sequenceContinuous,
-              @"low latency at call %zu, high quality at %zu: %@, original PCM (%zu mismatches, %zu packets)", at, back,
-              cases[i].cancelled ? @"no reset" : @"two packet boundary resets", trace.mismatches, trace.count);
-    }
+    __block BOOL applied = YES;
+    Trace trace = Drive(s.encoder, &s.tone, 400, &s.model, ^(size_t call) {
+        if (call == 200) applied = applied && [s.encoder applyConfiguration:s.ll];
+        if (call == 202) applied = applied && [s.encoder applyConfiguration:s.hq];
+    });
+    aptx_stream_free(s.model.stream);
+    Check(applied && !trace.error && trace.mismatches == 0 && AllPackets(trace, 0, trace.count, 668, 0x2A0, 0xA3) && trace.sequenceContinuous,
+          @"back to high quality 192 frames into the fade-out: fades in from the mirrored point to full gain with no reset (%zu of %zu packets "
+          @"differ, all 668 bytes, SSRC 0xA3)", trace.mismatches, trace.count);
+
+    s = OpenSession(kAdaptive, @"00:00:00:00:02:02");
+    back = 211 * 96;
+    s.model.gain = ^double(uint64_t f) {
+        if (f < at + kFade) return f < at ? 1 : FadeGain(kFade - 1 - (f - at));
+        if (f < back) return 0;
+        return f < back + kFade ? FadeGain(f - back) : 1;
+    };
+    applied = YES;
+    trace = Drive(s.encoder, &s.tone, 500, &s.model, ^(size_t call) {
+        if (call == 200) applied = applied && [s.encoder applyConfiguration:s.ll];
+        if (call == 211) applied = applied && [s.encoder applyConfiguration:s.hq];
+    });
+    aptx_stream_free(s.model.stream);
+    Check(applied && !trace.error && trace.mismatches == 0 && AllPackets(trace, 0, trace.count, 668, 0x2A0, 0xA3) && trace.sequenceContinuous,
+          @"back to high quality before reset: fades in on high quality right away (%zu of %zu packets differ)",
+          trace.mismatches, trace.count);
+
+    s = OpenSession(kAdaptive, @"00:00:00:00:02:03");
+    s.model.gain = ^double(uint64_t f) { return SwitchGain(f, at, 227 * 96); };
+    ModelAddReset(&s.model, 217 * 96, kR1LL, 0);
+    ModelAddReset(&s.model, 227 * 96, kR1HQ, 3);
+    applied = YES;
+    trace = Drive(s.encoder, &s.tone, 850, &s.model, ^(size_t call) {
+        if (call == 200) applied = applied && [s.encoder applyConfiguration:s.ll];
+        if (call == 220) applied = applied && [s.encoder applyConfiguration:s.hq];
+    });
+    aptx_stream_free(s.model.stream);
+    size_t second = 0;
+    BOOL runs = ThreeRuns(trace, 227, &second);
+    Check(applied && !trace.error && trace.mismatches == 0 && runs && trace.sequenceContinuous,
+          @"back during low latency silence: silence through both resets, high quality again from call %zu (%zu of %zu packets differ)",
+          runs ? trace.packets[second].call : 0, trace.mismatches, trace.count);
+
+    s = OpenSession(kAdaptive, @"00:00:00:00:02:04");
+    uint64_t turn = 229 * 96, silence = turn + 193;
+    s.model.gain = ^double(uint64_t f) {
+        if (f < turn) return SwitchGain(f, at, 217 * 96);
+        if (f < silence) return FadeGain(192 - (f - turn));
+        return SwitchGain(f, silence - kFade, 242 * 96);
+    };
+    ModelAddReset(&s.model, 217 * 96, kR1LL, 0);
+    ModelAddReset(&s.model, 242 * 96, kR1HQ, 3);
+    applied = YES;
+    trace = Drive(s.encoder, &s.tone, 1300, &s.model, ^(size_t call) {
+        if (call == 200) applied = applied && [s.encoder applyConfiguration:s.ll];
+        if (call == 229) applied = applied && [s.encoder applyConfiguration:s.hq];
+    });
+    aptx_stream_free(s.model.stream);
+    runs = ThreeRuns(trace, 242, &second);
+    Check(applied && !trace.error && trace.mismatches == 0 && runs && trace.sequenceContinuous,
+          @"back to high quality 192 frames into the fade-in: fades out from the mirrored point, high quality again "
+          @"from call %zu, fade-in (%zu of %zu packets differ)", runs ? trace.packets[second].call : 0, trace.mismatches, trace.count);
+
+    s = OpenSession(kAdaptive, nil);
+    applied = YES;
+    trace = Drive(s.encoder, &s.tone, 300, &s.model, ^(size_t call) {
+        if (call == 200) applied = [s.encoder applyConfiguration:s.ll] && [s.encoder applyConfiguration:s.hq];
+    });
+    aptx_stream_free(s.model.stream);
+    Check(applied && !trace.error && !trace.mismatches && AllPackets(trace, 0, trace.count, 668, 0x2A0, 0xA3) && trace.sequenceContinuous,
+          @"cancelling before the first fade frame leaves the stream unchanged");
+
+    s = OpenSession(kAdaptive, nil);
+    s.model.gain = ^double(uint64_t f) { return SwitchGain(f, at, 217 * 96); };
+    ModelAddReset(&s.model, 217 * 96, kR1LL, 0);
+    applied = YES;
+    trace = Drive(s.encoder, &s.tone, 400, &s.model, ^(size_t call) {
+        if (call == 200 || call == 221) applied = applied && [s.encoder applyConfiguration:s.ll];
+        if (call == 220) applied = applied && [s.encoder applyConfiguration:s.hq];
+    });
+    aptx_stream_free(s.model.stream);
+    Check(applied && !trace.error && !trace.mismatches && trace.count && trace.sequenceContinuous,
+          @"cancelling the return during priming keeps the full 20 ms of silence on low latency");
 }
 
 static void TestLevelHold(void) {
     printf("level hold during a switch\n");
+    uint64_t at = 200 * 96;
+
     // A drop to level 2 requested just before the switch to low latency waits, and the reset drops it
     Session s = OpenSession(kAdaptive, @"00:00:00:00:03:01");
-    ModelAddReset(&s.model, 200, kR1LL, 0);
+    s.model.gain = ^double(uint64_t f) { return SwitchGain(f, at, 217 * 96); };
+    ModelAddReset(&s.model, 217 * 96, kR1LL, 0);
     Trace trace = Drive(s.encoder, &s.tone, 800, &s.model, ^(size_t call) {
         if (call != 200) return;
         [s.encoder tickAdaptiveBitrate:0.6 queueDepth:3];
@@ -685,11 +793,12 @@ static void TestLevelHold(void) {
 
     // The adapter made for high quality drops a tier during the switch: the low-latency stream is held, the reset takes the tier
     s = OpenSession(kLowLatency, @"00:00:00:00:03:02");
-    ModelAddReset(&s.model, 202, kR1HQ, 2);
+    s.model.gain = ^double(uint64_t f) { return SwitchGain(f, at, 215 * 96); };
+    ModelAddReset(&s.model, 215 * 96, kR1HQ, 2);
     trace = Drive(s.encoder, &s.tone, 800, &s.model, ^(size_t call) {
-        if (call == 202) [s.encoder applyConfiguration:s.hq];
+        if (call == 200) [s.encoder applyConfiguration:s.hq];
         if (call == 203) [s.encoder tickAdaptiveBitrate:0.6 queueDepth:3];
-        if (call > 202) [s.encoder tickAdaptiveBitrate:0.002 queueDepth:0];
+        if (call > 200) [s.encoder tickAdaptiveBitrate:0.002 queueDepth:0];
     });
     aptx_stream_free(s.model.stream);
     first = FirstWithSSRC(trace, 0, 0xA3);
@@ -708,8 +817,10 @@ static void TestStreamWillStartDuringSwitch(void) {
         Session s = OpenSession(cases[c].from, cases[c].address);
         CodecConfiguration *target = cases[c].from == kAdaptive ? s.ll : s.hq;
         __block BOOL applied = NO;
-        Trace before = Drive(s.encoder, &s.tone, 202, &s.model, ^(size_t call) {
-            if (call == 201) applied = [s.encoder applyConfiguration:target];
+        uint64_t reset = cases[c].from == kAdaptive ? 217 * 96 : 215 * 96;
+        s.model.gain = ^double(uint64_t f) { return SwitchGain(f, 200 * 96, reset); };
+        Trace before = Drive(s.encoder, &s.tone, 211, &s.model, ^(size_t call) {
+            if (call == 200) applied = [s.encoder applyConfiguration:target];
         });
         aptx_stream_free(s.model.stream);
         uint16_t next = s.encoder.rtpSequence;
@@ -717,7 +828,7 @@ static void TestStreamWillStartDuringSwitch(void) {
         Model fresh = ModelOpen(cases[c].to, 895, cases[c].level);
         Trace after = Drive(s.encoder, &s.tone, 700, &fresh, nil);
         aptx_stream_free(fresh.stream);
-        Check(applied && !before.error && before.count && before.packets[before.count - 1].call < 200 && before.mismatches == 0 &&
+        Check(applied && !before.error && before.count && before.packets[before.count - 1].call < 210 && before.mismatches == 0 &&
               after.error == nil && after.mismatches == 0 && after.count >= 100 &&
               AllPackets(after, 0, after.count, cases[c].length, cases[c].timestamp, cases[c].ssrc) && after.packets[0].sequence == next &&
               after.sequenceContinuous,

@@ -39,7 +39,7 @@ This fork adds aptX Adaptive. The encoder is [aptx-adaptive-linux](https://githu
 - There are two bitrate choices, in **Settings › Codecs** or the streaming card's bitrate menu. **Adaptive** is high quality and lowers the bitrate while the link is busy, then raises it again. **Low latency** sends smaller packets more often at a fixed 265 kbps, to cut the delay. At 96 kHz, which only R2 offers, Low latency streams in high quality instead.
 - From the command line: `bazel-bin/CLI/bluebloom play "<name>" --codec aptx-adaptive --preset aptx-adaptive=abr` for Adaptive, or `--preset aptx-adaptive=265` for Low latency.
 
-Blue Bloom sends the audio at its original level from the first frame, including after a pause. When you switch between Adaptive and Low latency during playback, it finishes any packet in progress and uses the new mode for the next packet, without adding silence or a fade.
+Blue Bloom sends the audio at its original level from the first frame, including after a pause. Switching between Adaptive and Low latency during playback briefly fades the sound out and back in while the headphones stay connected.
 
 The offline tests run without headphones. The encoder gives byte for byte the same output as upstream's reference data. The tests also check the settings sent to the headphones, the packets at startup, after a pause and during mode changes, the bitrate steps, and that encoding reuses the same memory while it plays.
 

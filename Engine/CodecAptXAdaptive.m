@@ -4,14 +4,15 @@
 // (caps.c, session.c at 3ed4d68), which matches the hardware-tested aptx-linux sender for the Bowers & Wilkins Px7 S2e.
 // Media packet: 12-byte RTP header (SSRC 0xA3 high quality, 0xA1 low latency, timestamp = samples per channel of the packet)
 // followed by one codec packet from aptx_stream_push. Adaptive bitrate: BitrateAdapter moves the stream along its level ladder.
-// A preset change between high quality and low latency switches in place at the first packet boundary.
-// The encode path allocates nothing, takes no lock and logs nothing. Packet slots and the PCM block are made beforehand,
-// and a returned packet stays valid until the encode call after next.
+// Live changes between high quality and low latency fade out and in around a silent packet boundary reset.
+// The encode path allocates nothing, takes no lock and logs nothing. Packet slots for both profiles, the PCM block and the fade
+// table are made beforehand, and a returned packet stays valid until the encode call after next.
 
 #import "A2DPCodec.h"
 #import "A2DPProtocol.h"
 #import "BBLog.h"
 #import "BitrateAdapter.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 // The vendored header mixes _Nullable with unannotated pointers, and objc_library passes its include path as -I, not -isystem
@@ -56,8 +57,28 @@ static const uint32_t kSSRCLowLatency = 0xA1;
 
 enum { kStartLevel = 3, kLowestLevel = 2, kHighestLevel = 7 };
 enum { kChannels = 2 };
+enum {
+    kFramesPerMs48k = 48,
+    kFadeFrames = 10 * kFramesPerMs48k,
+    kMinSilentFrames = 14 * kFramesPerMs48k,
+    kPrimeFrames = 20 * kFramesPerMs48k
+};
+
+typedef enum { FadeSteady, FadeOut, FadeFinishPacket, FadeSilentPacket, FadePrime, FadeIn } FadeKind;
 
 enum { kPresetAdaptive = 0, kPresetLowLatency = 1 };
+
+static double gFadeGain[kFadeFrames];
+
+static void PrepareFadeGain(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (uint32_t j = 0; j < kFadeFrames; j++) {
+            double x = (double)(j + 1) / (double)(kFadeFrames + 1);
+            gFadeGain[j] = 0.5 * (1.0 - cos(M_PI * x));
+        }
+    });
+}
 
 static BOOL IsR2(const uint8_t *element) {
     return element[kExtensionByte] == 1;
@@ -132,6 +153,39 @@ static double NominalKbps(struct aptx_config config) {
     return bitrate / 1000.0;
 }
 
+static double NextGain(FadeKind *fade, uint32_t *frame, BOOL switching) {
+    double gain = 0;
+    switch (*fade) {
+        case FadeSteady:
+            return 1;
+        case FadeOut:
+            gain = gFadeGain[kFadeFrames - 1 - *frame];
+            if (++*frame >= kFadeFrames) {
+                *fade = FadeFinishPacket;
+                *frame = 0;
+            }
+            break;
+        case FadeFinishPacket:
+        case FadeSilentPacket:
+            ++*frame;
+            break;
+        case FadePrime:
+            if (++*frame >= kPrimeFrames && !switching) {
+                *fade = FadeIn;
+                *frame = 0;
+            }
+            break;
+        case FadeIn:
+            gain = gFadeGain[*frame];
+            if (++*frame >= kFadeFrames) {
+                *fade = FadeSteady;
+                *frame = 0;
+            }
+            break;
+    }
+    return gain;
+}
+
 static BOOL Switching(const struct aptx_stream *stream, struct aptx_config config) {
     return aptx_stream_config(stream).profile != config.profile;
 }
@@ -152,6 +206,8 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
     uint16_t _outMTU;
     size_t _framesPerCall;
     int32_t *_pcm;
+    FadeKind _fade;
+    uint32_t _fadeFrame;
     BOOL _atPacketBoundary;     // the stream holds no PCM of a packet under way
     BOOL _encodedSinceStart;
     NSMutableData *_slots[2][2];
@@ -169,6 +225,7 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
 
 - (instancetype)initWithConfig:(struct aptx_config)config outMTU:(uint16_t)outMTU guardKey:(NSString *)guardKey error:(NSString **)error {
     if ((self = [super init])) {
+        PrepareFadeGain();
         _config = config;
         _outMTU = outMTU;
         _budget = PacketBudget(outMTU);
@@ -181,6 +238,7 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
         }
         _framesPerCall = FramesPerCall(config.sample_rate, config.level == APTX_LEVEL_R2, _budget);
         _pcm = calloc(_framesPerCall * kChannels, sizeof(int32_t));
+        _fade = FadeSteady;
         _atPacketBoundary = YES;
         _noPackets = @[];
         [self makeSlotsForProfile:config.profile row:aptx_stream_row(_stream)];
@@ -277,6 +335,8 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
 // A switch in progress ends here, at the profile of the last applied configuration. The RTP sequence keeps counting
 - (void)streamWillStart {
     BOOL switching = _stream && Switching(_stream, _config);
+    _fade = FadeSteady;
+    _fadeFrame = 0;
     if (_stream && !_encodedSinceStart && !switching) return;
     aptx_stream_free(_stream);
     _stream = aptx_stream_new(_config, _budget);
@@ -292,7 +352,8 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
 }
 
 // A preset change between high quality and low latency at the same rate and R level switches in place. Everything the switch
-// needs on the media thread (the packet slots, the adapter) is made here. Asking for the streaming profile before the reset cancels the switch
+// needs on the media thread (the packet slots, the adapter) is made here, and the media thread runs the fade-out, the silence
+// with the reset and the fade-in. Asking for the streaming profile again mid-switch reverses it
 - (BOOL)applyConfiguration:(CodecConfiguration *)configuration {
     NSDictionary *p = configuration.parameters;
     if (!_stream || ![configuration.codec isEqualToString:kCodecIDAptXAdaptive] || configuration.sampleRate != _config.sample_rate ||
@@ -317,13 +378,45 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
     } else {
         _adapter = nil;
     }
+    [self steerFade:switching];
     if (switching) {
-        BBLog(@"aptX Adaptive: switching to %@ at the next packet boundary (%u kbps, %zu-byte packets)",
+        BBLog(@"aptX Adaptive: switching to %@ in place (%u kbps, %zu-byte packets): fade-out, silent packet, reset, fade-in",
               ProfileName(target), row.bitrate / 1000, row.packet_bytes);
     } else {
         BBLog(@"aptX Adaptive: back to %@ before the reset, reversing the switch", ProfileName(target));
     }
     return YES;
+}
+
+- (void)steerFade:(BOOL)switching {
+    switch (_fade) {
+        case FadeSteady:
+            if (switching) {
+                _fade = FadeOut;
+                _fadeFrame = 0;
+            }
+            break;
+        case FadeOut:
+            if (!switching) {
+                _fade = FadeIn;
+                _fadeFrame = kFadeFrames - 1 - _fadeFrame;
+            }
+            break;
+        case FadeIn:
+            if (switching) {
+                _fade = FadeOut;
+                _fadeFrame = kFadeFrames - 1 - _fadeFrame;
+            }
+            break;
+        case FadePrime:
+        case FadeFinishPacket:
+        case FadeSilentPacket:
+            if (!switching && (_fade != FadePrime || _fadeFrame >= kPrimeFrames)) {
+                _fade = FadeIn;
+                _fadeFrame = 0;
+            }
+            break;
+    }
 }
 
 // In place when the new budget gives the same packets and the same encode block, otherwise a new encoder opens at the new MTU.
@@ -342,22 +435,35 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
     return YES;
 }
 
-// The in-place reset to the configured profile at a packet boundary, so packet size, period, timestamp and SSRC change from
-// the next packet. Queued PCM is kept. A stream that refuses the row stays where it is and the switch ends
-- (void)resetToConfiguredProfile {
+- (void)advanceSwitchAtPacketBoundary {
+    if (_fade == FadeFinishPacket) {
+        _fade = FadeSilentPacket;
+        return;
+    }
+    if (_fade != FadeSilentPacket && _fade != FadePrime) return;
+    size_t minimum = _fade == FadePrime ? kPrimeFrames : kMinSilentFrames;
+    size_t packetFrames = aptx_stream_samples_per_packet(_stream) / kChannels;
+    if (_fadeFrame < MAX(minimum, packetFrames)) return;
+    _fadeFrame = 0;
     struct aptx_row row;
     if (aptx_table_row_for(_config, _budget, &row) != APTX_OK || aptx_stream_reset(_stream, _config, row) != APTX_OK) {
         _config.profile = aptx_stream_config(_stream).profile;
+        _fade = FadeIn;
         return;
     }
+    _fade = FadePrime;
     aptx_stream_hold_level(_stream, 0);
     if (_config.profile == APTX_PROFILE_HQ) [self followAdapter];
 }
 
-- (void)readPCM:(const uint8_t *)pcm {
+- (void)readPCM:(const uint8_t *)pcm switching:(BOOL)switching {
     size_t frames = _framesPerCall;
     for (size_t i = 0; i < frames * kChannels; i++, pcm += 3) {
         _pcm[i] = (int32_t)((uint32_t)pcm[0] << 8 | (uint32_t)pcm[1] << 16 | (uint32_t)pcm[2] << 24) >> 8;
+    }
+    for (size_t f = 0; f < frames && _fade != FadeSteady; f++) {
+        double gain = NextGain(&_fade, &_fadeFrame, switching);
+        for (uint32_t c = 0; c < kChannels; c++) _pcm[f * kChannels + c] = (int32_t)((double)_pcm[f * kChannels + c] * gain);
     }
 }
 
@@ -367,11 +473,11 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
         return nil;
     }
     _encodedSinceStart = YES;
-    if (_atPacketBoundary && Switching(_stream, _config)) [self resetToConfiguredProfile];
+    if (_atPacketBoundary && Switching(_stream, _config)) [self advanceSwitchAtPacketBoundary];
     BOOL switching = Switching(_stream, _config);
     aptx_stream_hold_level(_stream, switching);
     if (!switching && aptx_stream_pending_level(_stream) >= 0) aptx_stream_apply_level_now(_stream);
-    [self readPCM:pcm];
+    [self readPCM:pcm switching:switching];
     enum aptx_profile profile = aptx_stream_config(_stream).profile;
     size_t samples = aptx_stream_samples_per_packet(_stream) / kChannels;
     uint8_t *bytes = _slotBytes[profile][_nextSlot];
