@@ -757,7 +757,7 @@ static void TestReversal(void) {
     });
     aptx_stream_free(s.model.stream);
     Check(applied && !trace.error && !trace.mismatches && AllPackets(trace, 0, trace.count, 668, 0x2A0, 0xA3) && trace.sequenceContinuous,
-          @"cancelling before the first fade frame leaves the stream unchanged");
+          @"cancelling at the tone's zero crossing produces the same high quality packets as uninterrupted playback");
 
     s = OpenSession(kAdaptive, nil);
     s.model.gain = ^double(uint64_t f) { return SwitchGain(f, at, 217 * 96); };
@@ -1189,21 +1189,27 @@ static long CountAllocations(void (^work)(void)) {
 
 // High quality to low latency and back, each switch counted from the first call after applyConfiguration: (which allocates
 // on the caller's thread), with the tick before every call
-static void TestNoAllocationAcrossSwitch(void) {
-    NSString *address = @"00:00:00:00:05:02";
-    Session s = OpenSession(kAdaptive, address);
-    aptx_stream_free(s.model.stream);
-    size_t frames = s.encoder.framesPerCall, blocks = 500, calls = 600;
+static void TestNoAllocationAcrossSwitch(NSData *caps, BOOL r2) {
+    NSString *address = r2 ? @"00:00:00:00:05:03" : @"00:00:00:00:05:02";
+    NSString *error = nil;
+    id<A2DPEncoder> encoder = MakeEncoder(caps, 48000, kAdaptive, r2, 895, address, &error);
+    CodecConfiguration *ll = [Codec() configurationForCapability:caps sampleRate:48000 options:Options(kLowLatency, r2, address)];
+    CodecConfiguration *hq = [Codec() configurationForCapability:caps sampleRate:48000 options:Options(kAdaptive, r2, address)];
+    if (!encoder || !ll || !hq) {
+        Check(NO, @"R%d: switch allocation fixture failed (%@)", r2 ? 2 : 1, error);
+        return;
+    }
+    size_t frames = encoder.framesPerCall, blocks = 500, calls = 600;
     NSMutableData *pcm = [NSMutableData dataWithLength:blocks * frames * kPCMBytesPerSample];
     int32_t *values = calloc(blocks * frames * 2, sizeof(int32_t));
-    ToneFill(&s.tone, blocks * frames, pcm.mutableBytes, values);
+    Tone tone = { 48000, 0 };
+    ToneFill(&tone, blocks * frames, pcm.mutableBytes, values);
     free(values);
     const uint8_t *bytes = pcm.bytes;
     __block size_t packets = 0, call = 0;
     __block BOOL failed = NO;
-    __block uint32_t ssrcs = 0;
+    __block uint32_t lastSSRC = 0;
     __block uint64_t maxTicks = 0;
-    id<A2DPEncoder> encoder = s.encoder;
     void (^step)(void) = ^{
         @autoreleasepool {
             [encoder tickAdaptiveBitrate:0.0005 queueDepth:0];
@@ -1213,37 +1219,33 @@ static void TestNoAllocationAcrossSwitch(void) {
             maxTicks = MAX(maxTicks, mach_absolute_time() - begin);
             if (!output) failed = YES;
             packets += output.count;
-            for (NSData *packet in output) ssrcs |= 1u << (((const uint8_t *)packet.bytes)[11] & 0x0F);
+            for (NSData *packet in output) lastSSRC = ReadBE32((const uint8_t *)packet.bytes + 8);
         }
     };
     for (size_t i = 0; i < 200; i++) step();
-    maxTicks = 0;
-    packets = 0;
-    ssrcs = 0;
-    long counted = 0;
-    for (CodecConfiguration *target in @[s.ll, s.hq]) {
+    for (CodecConfiguration *target in @[ll, hq]) {
+        maxTicks = 0;
+        packets = 0;
+        lastSSRC = 0;
         BOOL applied = [encoder applyConfiguration:target];
-        counted += CountAllocations(^{
+        long counted = CountAllocations(^{
             for (size_t i = 0; i < calls; i++) step();
         });
-        failed = failed || !applied;
+        Check(applied && !failed && frames == (r2 ? 48 : 96) && counted == 0 && lastSSRC == (target == ll ? 0xA1 : 0xA3),
+              @"R%d switch to %@: %ld allocation calls over %zu encode and tickAdaptiveBitrate calls (%zu frames, %zu packets, final SSRC 0x%02X)",
+              r2 ? 2 : 1, target == ll ? @"low latency" : @"high quality", counted, calls, frames, packets, lastSSRC);
+        printf("    encode time per call across the switch: max %.1f us\n", BBTicksToSeconds(maxTicks) * 1e6);
     }
-    Check(!failed && counted == 0 && ssrcs == ((1u << 0x3) | (1u << 0x1)), @"a whole switch to low latency and back: %ld allocation calls over "
-          @"2 x %zu encode and tickAdaptiveBitrate calls (%zu packets, SSRC 0xA1 and 0xA3 seen)", counted, calls, packets);
-    printf("    encode time per call across the switch: max %.1f us\n", BBTicksToSeconds(maxTicks) * 1e6);
 }
 
-static void TestNoAllocation(void) {
-    printf("no allocation on the encode path\n");
-    if (!InstallCounters()) {
-        Check(NO, @"allocation counters installed");
-        return;
-    }
-    struct { NSString *name; NSInteger preset; } cases[] = { { @"high quality", kAdaptive }, { @"low latency", kLowLatency } };
+static void TestNoAllocationForDecoder(NSData *caps, BOOL r2) {
+    struct { NSString *name; NSInteger preset; size_t packetFrames; } cases[] = {
+        { @"high quality", kAdaptive, r2 ? 912 : 672 }, { @"low latency", kLowLatency, 480 }
+    };
     for (size_t c = 0; c < 2; c++) {
         NSString *error = nil;
-        id<A2DPEncoder> encoder = MakeEncoder(Px7Caps(), 48000, cases[c].preset, NO, 895, @"00:00:00:00:00:05", &error);
-        size_t frames = encoder.framesPerCall, blocks = 500;
+        id<A2DPEncoder> encoder = MakeEncoder(caps, 48000, cases[c].preset, r2, 895, @"00:00:00:00:00:05", &error);
+        size_t frames = encoder.framesPerCall, blocks = 500, warmup = 200, calls = 10000;
         NSMutableData *pcm = [NSMutableData dataWithLength:blocks * frames * kPCMBytesPerSample];
         int32_t *values = calloc(blocks * frames * 2, sizeof(int32_t));
         Tone tone = { 48000, 0 };
@@ -1266,18 +1268,30 @@ static void TestNoAllocation(void) {
                 packets += output.count;
             }
         };
-        for (size_t i = 0; i < 200; i++) step(i);
+        for (size_t i = 0; i < warmup; i++) step(i);
         packets = 0;
         ticks = maxTicks = 0;
         long counted = CountAllocations(^{
-            for (size_t i = 0; i < 10000; i++) step(i);
+            for (size_t i = 0; i < calls; i++) step(i);
         });
-        Check(!failed && packets > 1000 && counted == 0, @"%@: %ld allocation calls over 10 000 encode and tickAdaptiveBitrate calls "
-              @"(%zu packets, 5 s of ticks, no tier change)", cases[c].name, counted, packets);
+        size_t expected = (warmup + calls) * frames / cases[c].packetFrames - warmup * frames / cases[c].packetFrames;
+        Check(!failed && frames == (r2 ? 48 : 96) && packets == expected && counted == 0,
+              @"R%d %@: %ld allocation calls over %zu encode and tickAdaptiveBitrate calls (%zu packets, expected %zu)",
+              r2 ? 2 : 1, cases[c].name, counted, calls, packets, expected);
         printf("    encode time per call (%zu frames, %.1f ms of audio): mean %.1f us, max %.1f us\n", frames, frames * 1000.0 / 48000,
-               BBTicksToSeconds(ticks) / 10000 * 1e6, BBTicksToSeconds(maxTicks) * 1e6);
+               BBTicksToSeconds(ticks) / calls * 1e6, BBTicksToSeconds(maxTicks) * 1e6);
     }
-    TestNoAllocationAcrossSwitch();
+    TestNoAllocationAcrossSwitch(caps, r2);
+}
+
+static void TestNoAllocation(void) {
+    printf("no allocation on the encode path\n");
+    if (!InstallCounters()) {
+        Check(NO, @"allocation counters installed");
+        return;
+    }
+    TestNoAllocationForDecoder(Px7Caps(), NO);
+    TestNoAllocationForDecoder(R2Caps(0xD1), YES);
     long control = CountAllocations(^{
         @autoreleasepool {
             NSMutableData *data = [NSMutableData dataWithLength:16];
