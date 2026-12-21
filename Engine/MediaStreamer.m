@@ -65,6 +65,7 @@ static const double kDepthWarmupSeconds = 1;
 static const double kCaptureJitterSeconds = 0.012;
 // The same with the virtual device: one fetch interval (20 ms, SystemAudio kPollIntervalNs) plus the fetch timer's 2 ms leeway
 static const double kVirtualDeviceJitterSeconds = 0.022;
+static const double kLowLatencyJitterSeconds = 0.011;
 // Live capture send pacing (token bucket, in frames). Core Audio may hand over 50-85 ms of sound at once (IO buffers of
 // 2400/4096/4800 frames); encoding and writing it as fast as the socket takes it pours it into the headphones within a few
 // ms, eats their 40-75 ms jitter buffer and shows up as "buffer full". Instead encode at most a little faster than real
@@ -247,7 +248,7 @@ static void *MediaThreadMain(void *context) {
         _capture = [source respondsToSelector:@selector(availableFrames)];
         _sourceReportsChunks = _capture && [source respondsToSelector:@selector(chunkFrames)];
         _eventDriven = _capture && [source isKindOfClass:SystemAudioSource.class] && ((SystemAudioSource *)source).signalsData;
-        _captureJitterSeconds = _eventDriven ? kVirtualDeviceJitterSeconds : kCaptureJitterSeconds;
+        _captureJitterSeconds = kCaptureJitterSeconds;
         _pcm = [NSMutableData dataWithLength:encoder.framesPerCall * kPCMBytesPerSample];
         _pending = [NSMutableArray array];
         _notifications = [NSMutableArray array];
@@ -443,6 +444,9 @@ static void *MediaThreadMain(void *context) {
     _lateSettled = NO;
     _stallReported = NO;
     _lastAbrTicks = mach_absolute_time();
+    if (_eventDriven) {
+        _captureJitterSeconds = ((SystemAudioSource *)_source).lowLatencyPolling ? kLowLatencyJitterSeconds : kVirtualDeviceJitterSeconds;
+    }
     [self restartEncoderStream];
     [self resetPacing];
     _running = YES;
@@ -652,6 +656,7 @@ static void *MediaThreadMain(void *context) {
             encoder.rtpTimestamp = previous.rtpTimestamp;
         }
         _encoder = encoder;
+        if (_eventDriven) _captureJitterSeconds = kVirtualDeviceJitterSeconds;
         _encoderTicksAbr = [encoder respondsToSelector:@selector(tickAdaptiveBitrate:queueDepth:)];
         _lastAbrTicks = mach_absolute_time();
         _framesSincePacket = 0;
@@ -668,6 +673,10 @@ static void *MediaThreadMain(void *context) {
 - (BOOL)applyConfiguration:(CodecConfiguration *)configuration {
     pthread_mutex_lock(&_lock);
     BOOL applied = [_encoder respondsToSelector:@selector(applyConfiguration:)] && [_encoder applyConfiguration:configuration];
+    if (applied && _eventDriven) {
+        BOOL lowLatency = [[A2DPCodec codecWithID:configuration.codec] prefersLowLatencyCaptureForConfiguration:configuration];
+        _captureJitterSeconds = lowLatency ? kLowLatencyJitterSeconds : kVirtualDeviceJitterSeconds;
+    }
     pthread_mutex_unlock(&_lock);
     return applied;
 }

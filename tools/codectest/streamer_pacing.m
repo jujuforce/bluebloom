@@ -688,6 +688,7 @@ static const int kMaxAttempts = 3;
 // the fetch never calls dataHandler, so only the pacing budget and the idle limit wake the thread. countWakeups alone: the
 // same counting on the 2 ms grid, for comparison
 @property (nonatomic) BOOL eventDriven;
+@property (nonatomic) BOOL lowLatencyPolling;
 @property (nonatomic) BOOL silentFetch;
 @property (nonatomic) BOOL countWakeups;
 // Event driven with the media thread held off this long at every wakeup (LateMediaThreadSource), 0 for none
@@ -777,6 +778,7 @@ static const int kMaxAttempts = 3;
     scenario.verify = _verify;
     scenario.stallLimitMs = _stallLimitMs;
     scenario.eventDriven = _eventDriven;
+    scenario.lowLatencyPolling = _lowLatencyPolling;
     scenario.silentFetch = _silentFetch;
     scenario.countWakeups = _countWakeups;
     scenario.lateMediaThreadSeconds = _lateMediaThreadSeconds;
@@ -1005,6 +1007,10 @@ static const int kMaxAttempts = 3;
         Class sourceClass = _lateMediaThreadSeconds > 0 ? LateMediaThreadSource.class
                           : _eventDriven || _countWakeups ? SignalingCaptureSource.class : SystemAudioSource.class;
         capture = MakeCaptureSourceOfClass(sourceClass, _rate);
+        if (_lowLatencyPolling) {
+            [capture setValue:@YES forKey:@"pollMode"];
+            capture.lowLatencyPolling = YES;
+        }
         if (_lateMediaThreadSeconds > 0) ((LateMediaThreadSource *)capture).lateSeconds = _lateMediaThreadSeconds;
         if (!_eventDriven && _countWakeups) ((SignalingCaptureSource *)capture).signals = NO;
         producer = [[BurstProducer alloc] initWithSource:capture rate:_rate chunk:_chunk];
@@ -3798,6 +3804,24 @@ int main(void) {
             if (aptxCases[i].silentFetch) s.stallLimitMs = 25;
             [group1 addObject:s];
         }
+        Scenario *resume = [Scenario capture:@"aptx-adaptive-ll-resume" codec:@"aptx-adaptive" rate:48000 chunk:480 seconds:2.5
+                                      link:@[@[@0, @0], @[@0.15, @(kHealthyKbps)]]];
+        resume.eventDriven = YES;
+        resume.lowLatencyPolling = YES;
+        resume.preset = @1;
+        resume.verify = ^(Scenario *s) {
+            CheckCommon(s);
+            double backlog = [s queuedSecondsFrom:0.15];
+            [s check:backlog > 0.10 && s.captureDropped == 0 format:@"%.0f ms of sound queued at restart, %llu frames dropped",
+                backlog * 1000, s.captureDropped];
+            double tail = [s drainedFrom:0.15 to:INFINITY queuedAtMost:0.036];
+            double caughtUp = [s drainedFrom:0.15 to:INFINITY queuedAtMost:0.020];
+            double pace = [s encodeRateFrom:tail to:caughtUp];
+            [s check:tail > 0 && pace > 1.09 && pace < 1.20 format:@"catching up from 36 to 20 ms queued (%.3fx)", pace];
+            double burst = [s maxEncodeRateFrom:0.15 to:INFINITY window:0.01] * 10;
+            [s check:burst <= 24 format:@"largest burst %.1f ms within 10 ms <= 24 ms", burst];
+        };
+        [group1 addObject:resume];
         // The link stops dead for 2 s (shorter than the 3 s stall report) and stays stopped: adaptive bitrate keeps stepping
         // down on the wall clock with nothing encoded. Here rather than with the congestion scenarios: only one SBC encoder
         // can exist at a time, so the two SBC scenarios must not run side by side
