@@ -38,9 +38,20 @@ The Bathys MG examined here reported **2.0.6** through Focal's firmware informat
 
 The public distribution server also supplied version 2.0.6 packages for both assistant variants. The separate software version fields in the application configuration changed from `0,2,0,5` to `0,2,0,6`. The controller patch contains a value of `0x3926` matching the observed LMP subversion in both releases. This further connects the packages to this controller family, but cannot distinguish releases or identify the exact chip.
 
-A second read over the Bluetooth Serial Port service confirmed 2.0.6. The [GAIA application version query](https://github.com/qiu-yongheng/GAIAControl/blob/master/gaialibrary/src/main/java/com/qualcomm/libraries/gaia/GAIA.java#L530-L539) returned 16 bytes on this pair. All eight words matched the device and software fields of the full and partial update packages after accounting for byte order. The assistant variant comes from a separate query. The module ID query succeeded but returned eight zero bytes, leaving the chip model unknown.
+A second read over the Bluetooth Serial Port service confirmed 2.0.6. The [GAIA application version query](https://github.com/qiu-yongheng/GAIAControl/blob/master/gaialibrary/src/main/java/com/qualcomm/libraries/gaia/GAIA.java#L530-L539) returned 16 bytes on this pair. All eight words matched the device and software fields of the full and partial update packages after accounting for byte order. The assistant variant comes from a separate query. The module ID query succeeded but returned eight zero bytes. USB provided a more specific identification.
 
-An archived update package omits device-specific state. Having the file does not establish a supported recovery method. [Focal's Bathys MG FAQ](https://www.focal.com/products/bathys-mg) directs owners to the Focal & Naim app for updates.
+### USB identification and recovery limits
+
+On hardware revision 1.1, the switch position changed which USB device the Mac saw with the same cable attached. These observations came from USB descriptors, without sending vendor commands.
+
+| Switch | USB identity | Interfaces |
+| --- | --- | --- |
+| DAC | `262A:1930` Focal Bathys MG | One audio control, two audio streaming and one consumer HID |
+| ON | `0A12:4007` **Qualcomm QCC5126** behind hub `0A12:4010` | Consumer HID and vendor-specific HID |
+
+The QCC5126 identification comes from the device's product string. [Other products share the numeric USB ID](https://github.com/fwupd/fwupd/blob/main/plugins/qc-s5gen2/README.md#guid-generation). Neither position advertised [standard USB firmware upgrade or mass storage](https://www.usb.org/defined-class-codes). The vendor-specific HID interface remains untested.
+
+The [GAIA partition information queries](https://github.com/qiu-yongheng/GAIAControl/blob/master/gaialibrary/src/main/java/com/qualcomm/libraries/gaia/GAIA.java#L211-L221) both returned [unsupported](https://github.com/qiu-yongheng/GAIAControl/blob/master/gaialibrary/src/main/java/com/qualcomm/libraries/gaia/GAIA.java#L839-L842) on this pair. An archived update and a settings snapshot cannot establish a full flash backup or a working restore. The [Bathys MG manual, sections 15–17](https://dam.focal-naim.com/m/2660b521809785ee/original/Notice_Bathys_MG_web-pdf.pdf#page=23) describes app updates and a factory reset that erases saved data. It gives no same-version firmware restore procedure.
 
 ### Is 96 kHz just disabled?
 
@@ -50,7 +61,7 @@ The three explicit 96 kHz choices in the schema concern wired audio. Only the S/
 
 In part 9 the standalone Adaptive capability uses rate byte `0x19`, matching the live reply. A second occurrence with `0x18` is nested inside vendor `0x000A`, codec `0x0107`. Neither includes a 96 kHz flag or the R2 marker. The live latency values differ from the zeroed templates, so firmware fills in some fields at runtime.
 
-All eight packages target `QCC512Xx`. The full images name the development board `QCC5126-AB_DEV-BRD-R2-AA`. The board revision does not identify the codec revision. [Qualcomm's QCC5100 brief, page 2, notes 1 and 6](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/87-CF482-1.pdf#page=2) limits its 96 kHz aptX Adaptive claim to QCC514x, QCC5151 and QCC5171. It lists QCC512x at Bluetooth 5.1, while this controller reports 5.2. The exact chip and the maximum decoder rate remain unconfirmed.
+All eight packages target `QCC512Xx`. The full images name the development board `QCC5126-AB_DEV-BRD-R2-AA`, consistent with the USB identification. The board revision does not identify the codec revision. [Qualcomm's QCC5100 brief, page 2, notes 1 and 6](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/87-CF482-1.pdf#page=2) limits its 96 kHz aptX Adaptive claim to QCC514x, QCC5151 and QCC5171. It lists QCC512x at Bluetooth 5.1, while this controller reports 5.2. The maximum decoder rate remains unconfirmed.
 
 ### Comparing receivers
 
@@ -62,7 +73,9 @@ Treat 48 kHz as the supported Bluetooth rate for this pair. After any official u
 
 ## Optional controls
 
-[Blue Bloom 1.2.0](https://github.com/jonathanlu98/bluebloom/releases/tag/v1.2.0) reports hardware testing on the original Bathys. The [bundled profile](plugins/focal-bathys.bbplugin) also matches the name Bathys MG. **Responses on the MG remain unverified.** The offline tests use simulated replies.
+[Blue Bloom 1.2.0](https://github.com/jonathanlu98/bluebloom/releases/tag/v1.2.0) reports hardware testing on the original Bathys. On one Bathys MG running 2.0.6, the [bundled profile's](plugins/focal-bathys.bbplugin) read requests for ANC, strength, logo, EQ enable and all five band gains returned matching responses twice through the CLI. Writes and the complete plugin UI remain unverified on this pair.
+
+**A Blue Bloom preset saves five gains only.** Focal's Dynamic preset also changes filter types, frequencies, Q and global gain. Some gains fall between the sliders' half-decibel steps. Use Focal & Naim to select the original factory curve.
 
 1. In **Settings › Plugins**, select **Install** next to Focal Bathys. Installation leaves the new profile disabled.
 2. Enabling the profile for a pair of headphones allows connection-time queries for ANC mode, strength, logo brightness, custom EQ and all five bands. Wait for the readings before changing a setting. If they fail, disable the profile.
