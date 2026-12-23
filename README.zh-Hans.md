@@ -8,7 +8,7 @@
 
 <p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
 
-Blue Bloom 是一款菜单栏 app，用耳机支持的最好编码把 Mac 的声音推到蓝牙耳机：**LDAC、LHDC V5、aptX HD、aptX、AAC 或 SBC**。macOS 自己只会用 AAC 或 SBC。
+Blue Bloom 是一款菜单栏 app，用耳机支持的最好编码把 Mac 的声音推到蓝牙耳机：**LDAC、LHDC V5、aptX Adaptive、aptX HD、aptX、AAC 或 SBC**。macOS 自己只会用 AAC 或 SBC。
 
 <p align="center">
   <picture>
@@ -21,11 +21,12 @@ Blue Bloom 是一款菜单栏 app，用耳机支持的最好编码把 Mac 的声
 
 ## 功能
 
-- **更好的编码**：LDAC 最高 96 kHz / 24 位（330、660 或 990 kbps），LHDC V5 最高 96 kHz / 24 位（256 到 1000 kbps，实验性），aptX HD（24 位），aptX，最高 320 kbps 的 AAC，以及包括 SBC XQ（双声道，约 500 kbps）在内的 SBC。
-- **自适应码率**：蓝牙链路拥堵时，LDAC、LHDC V5、SBC、AAC 自动降码率，链路好转后再升回来。
+- **更好的编码**：LDAC 最高 96 kHz / 24 位（330、660 或 990 kbps），LHDC V5 最高 96 kHz / 24 位（256 到 1000 kbps，实验性），aptX Adaptive（24 位，265 到 427 kbps），aptX HD（24 位），aptX，最高 320 kbps 的 AAC，以及包括 SBC XQ（双声道，约 500 kbps）在内的 SBC。
+- **自适应码率**：蓝牙链路拥堵时，LDAC、LHDC V5、aptX Adaptive、SBC、AAC 自动降码率，链路好转后再升回来。
 - **Wi-Fi 共存与抗干扰**：自动识别 2.4 GHz Wi-Fi 并调整单包大小与恢复节奏；在**设置 › 高级 › Wi-Fi 干扰**里还提供可选的**推流时暂停隔空投送和隔空播放**开关，用于避免共用 Wi-Fi 与蓝牙射频的 Mac 因 AWDL 及 Wi-Fi Aware（`nan0`）发现突发造成的断音。
 - **蓝牙链路优先级与 BLE 鼠标共存**：**设置 › 高级 › 蓝牙链路 › 继承 macOS 的链路优先级**（默认开启）可在接管耳机时尽量保留高链路优先级；当 BLE 鼠标或触控板共用蓝牙射频时，SBC 与 aptX 会自动使用 2-DH3 短包并采用更慢的自适应码率恢复。
 - **耳机插件与 Plugin Studio**：支持格式 3 `.bbplugin` 插件，可在连接时自动下发指令（例如在 HUAWEI FreeBuds Pro 5 上解锁 LDAC），或直接在菜单栏控制降噪、均衡器、灯光等功能；内置可视化 **Plugin Studio**，支持实时预览与离线演练。详见 [`docs/plugins.md`](docs/plugins.md) 及 [`docs/plugins/`](docs/plugins) 中的示例插件。
+- **Focal Bathys** 插件支持降噪、通透模式、灯光和自定义五段均衡器预设。在设置中安装后需单独启用。上游仅在初代 Bathys 上验证过，详见 [Bathys MG 兼容性与采样率](docs/bathys-mg.md)。
 - **采样率跟随音乐**：Apple Music 播放时尽量用曲目的采样率（在编码支持的范围内），其他时候跟随输出设备。播放器把设备设成编码不支持的采样率时（比如 Roon 独占模式向 aptX 耳机播放 96 kHz 专辑），Blue Bloom 会转换到编码支持的最接近的采样率。
 - **音量和按键**：Mac 的音量直接调耳机自己的功放（AVRCP 绝对音量），耳机上的播放、暂停、切歌按键控制 Mac。对于不响应 AVRCP 按键的播放器，可在**设置 › 音频 › 播放**开启**将耳机按键用作媒体键**（默认关闭；需要授予辅助功能权限，按键会唤醒休眠显示器），通过系统媒体键控制播放与切歌。
 - **通话时使用耳机**：可在**设置 › 音频 › 播放**开启（默认关闭）。检测到麦克风被应用占用时，Blue Bloom 会自动暂停音乐并将耳机交回 macOS，通话结束约 5 秒后再接回并继续播放。
@@ -54,20 +55,14 @@ Blue Bloom 是一款菜单栏 app，用耳机支持的最好编码把 Mac 的声
 
 ## 安装
 
-### 下载
-
-1. 从 [Releases](https://github.com/jonathanlu98/bluebloom/releases) 下载 `BlueBloom-<版本>.dmg`，打开后把 Blue Bloom 拖进「应用程序」。
-2. 打开 Blue Bloom。它还没有用 Apple 开发者 ID 签名，第一次打开会被 macOS 拦下：到**系统设置 › 隐私与安全性**里点**仍要打开**。
-3. 允许访问蓝牙，阅读首次说明，按提示安装 Blue Bloom 音频设备，需要输入一次管理员密码。
-
-由于还没有开发者 ID 签名，每次更新后 macOS 都会重新询问蓝牙权限。如果开启了**将耳机按键用作媒体键**，更新后可能还需要在**辅助功能**中重新授权。
+此分支需从源码构建。首次使用时，请允许访问蓝牙并按提示安装音频设备。重新构建后，可能需要再次授权蓝牙并让音频驱动程序信任新签名。
 
 ### 从源码构建
 
 你需要 Xcode 26 或更高版本，以及 [Bazelisk](https://github.com/bazelbuild/bazelisk)（`brew install bazelisk`）。
 
 ```sh
-git clone https://github.com/jonathanlu98/bluebloom.git
+git clone https://github.com/jujuforce/bluebloom.git
 cd bluebloom
 tools/install-app.sh
 ```
@@ -86,7 +81,7 @@ tools/install-app.sh
 开发者手上没有大多数耳机，能不能修好全靠日志。
 
 1. 出问题后尽快打开**设置 › 高级 › 导出诊断信息…**，它会在桌面保存 `BlueBloom-Diagnostics-<日期>.zip`，里面有 Blue Bloom 的日志和最近两小时的 macOS 蓝牙日志。蓝牙地址已打码，设备名称会保留。
-2. 用 **Bug report** 表单[提交 issue](https://github.com/jonathanlu98/bluebloom/issues/new/choose)，附上这个 zip；表单里还要贴上**复制诊断信息**得到的摘要。
+2. 分享诊断信息前，请先检查是否包含个人信息，再到[此分支的问题页面](https://github.com/jujuforce/bluebloom/issues)反馈。
 
 非常欢迎报告还没测过的耳机：**Headphones report** 表单用来收集 Blue Bloom 在你的耳机上的表现，好坏都可以。可以用中文写。
 

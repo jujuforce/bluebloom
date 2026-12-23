@@ -215,6 +215,22 @@ cc_test(
     deps = [":headset_plugin_dryrun_lib"],
 )
 
+# Exercise the distributed Bathys plugin against synthetic GAIA replies, without opening a Bluetooth channel.
+objc_library(
+    name = "headset_bathys_lib",
+    testonly = True,
+    srcs = ["headset_bathys.m"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "headset_bathys",
+    size = "small",
+    args = ["$(rootpath //:docs/plugins/focal-bathys.bbplugin)"],
+    data = ["//:docs/plugins/focal-bathys.bbplugin"],
+    deps = [":headset_bathys_lib"],
+)
+
 # Live capture streaming test: MediaStreamer fed in Core Audio sized bursts (50-85 ms IO buffers) through SystemAudioSource,
 # writing into a socketpair read by a simulated link (healthy, then throttled and released) → send pacing, queue depth, LDAC
 # ABR and BitrateAdapter (SBC) tier changes, chunk size estimate, file playback. Runs in real time (about 45 s).

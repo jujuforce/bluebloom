@@ -724,5 +724,11 @@
   "Pause Bluetooth when silent": "靜音時暫停藍牙",
   "Pausing saves headphone battery. A longer wait keeps the start of sound from being cut off after a quiet moment, such as in a call.": "暫停可節省耳機電量。等待時間更長時，安靜片刻後（例如通話中）聲音的開頭不會被截掉。",
   "Sends SBC and aptX in shorter packets while a Bluetooth LE mouse or trackpad is connected. On by default; a change applies right away, without reconnecting.": "連接藍牙 LE 滑鼠或觸控式軌跡板時，以較短的封包傳送 SBC 和 aptX。預設開啟；切換後立即生效，無需重新連接。",
-  "Short packets with a Bluetooth LE mouse": "使用藍牙 LE 滑鼠時傳送短封包"
+  "Short packets with a Bluetooth LE mouse": "使用藍牙 LE 滑鼠時傳送短封包",
+  "Apply": "套用",
+  "EQ presets": "等化器預設",
+  "Preset name": "預設名稱",
+  "Select a preset": "選擇預設",
+  "Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.": "已在初代 Bathys 上測試。尚未驗證與 Bathys MG 的相容性。安裝後請另行啟用外掛程式。",
+  "Waiting for all five EQ bands.": "正在等候全部五個頻段的等化器資料。"
 }

@@ -1,7 +1,7 @@
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 
 # Blue Bloom's own license (MIT): third_party_notices in App/BUILD.bazel puts it at the start of the third-party notices
-exports_files(["LICENSE"])
+exports_files(["LICENSE", "docs/plugins/focal-bathys.bbplugin"])
 
 # Switch for private codec plugins: turned on by build --define=private_codecs=1 in the local user.bazelrc (not in the repository),
 # linking the plugins collected in private/ (not in the repository). Release builds leave it off; without a private/ directory the build works as long as the switch is off

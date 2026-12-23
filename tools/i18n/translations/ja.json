@@ -724,5 +724,11 @@
   "Pause Bluetooth when silent": "無音時に Bluetooth を一時停止",
   "Pausing saves headphone battery. A longer wait keeps the start of sound from being cut off after a quiet moment, such as in a call.": "一時停止するとヘッドフォンのバッテリーを節約できます。待ち時間を長くすると、通話中など少し無音が続いたあとでも音の出だしが欠けなくなります。",
   "Sends SBC and aptX in shorter packets while a Bluetooth LE mouse or trackpad is connected. On by default; a change applies right away, without reconnecting.": "Bluetooth LE のマウスやトラックパッドの接続中、SBC と aptX を短いパケットで送ります。デフォルトでオン。変更は再接続なしですぐに反映されます。",
-  "Short packets with a Bluetooth LE mouse": "Bluetooth LE マウス使用時は短いパケットで送る"
+  "Short packets with a Bluetooth LE mouse": "Bluetooth LE マウス使用時は短いパケットで送る",
+  "Apply": "適用",
+  "EQ presets": "EQ プリセット",
+  "Preset name": "プリセット名",
+  "Select a preset": "プリセットを選択",
+  "Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.": "初代 Bathys でテスト済みです。Bathys MG との互換性は未確認です。インストール後にプラグインを別途有効にしてください。",
+  "Waiting for all five EQ bands.": "EQ の 5 バンドの値を取得中です。"
 }

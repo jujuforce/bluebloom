@@ -180,6 +180,21 @@ struct PluginsSettingsPane: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
 
+        if !model.plugins.allStoredIDs.contains(BathysEQ.pluginID),
+           let url = Bundle.main.url(forResource: "focal-bathys", withExtension: PluginStore.fileExtension) {
+            Section {
+                HStack {
+                    Text(verbatim: "Focal Bathys")
+                    Spacer()
+                    Button("Install") { open(url) }
+                }
+            } footer: {
+                Text("Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
         if !model.plugins.unreadablePlugins.isEmpty {
             Section {
                 ForEach(model.plugins.unreadablePlugins) { item in
@@ -332,7 +347,7 @@ struct PluginsSettingsPane: View {
             fileError = error.message
         case .success(let plugin):
             var device: BluetoothDevice?
-            if let current = model.activeDevice, model.pluginFits(plugin, device: current) == true,
+            if plugin.identifier != BathysEQ.pluginID, let current = model.activeDevice, model.pluginFits(plugin, device: current) == true,
                !model.devices.record(current.address).plugins.contains(plugin.identifier) {
                 device = current
             }

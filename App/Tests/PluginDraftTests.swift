@@ -630,3 +630,52 @@ final class PluginDraftTests: XCTestCase {
         XCTAssertEqual(enInspect.plugin?.controls.first?.options.first?.label, "Active Noise Cancelling")
     }
 }
+
+final class BathysEQTests: XCTestCase {
+    private func sliders() -> [HeadsetControl] {
+        (1...5).map { index in
+            let band = HeadsetControl()
+            band.pluginIdentifier = BathysEQ.pluginID
+            band.identifier = "eq-band-\(index)"
+            band.kind = .slider
+            band.minimum = -6
+            band.maximum = 6
+            band.step = 0.5
+            band.write = HeadsetControlRequest()
+            return band
+        }
+    }
+
+    func testPresetsNeedFiveConfirmedBathysSliders() throws {
+        let bands = sliders()
+        let eq = try XCTUnwrap(BathysEQ(controls: Array(bands.reversed())))
+        var states: [String: HeadsetControlState] = [:]
+        for (index, band) in bands.enumerated() {
+            states[band.key] = HeadsetControlState.unknown().withKnown(.confirmed, value: NSNumber(value: index), basis: .query, at: 0)
+        }
+        XCTAssertEqual(eq.current(states), [0, 1, 2, 3, 4])
+        let key = bands[0].key
+        states[key] = states[key]?.withPending(.writing, target: 3, since: 0)
+        XCTAssertNil(eq.current(states))
+        states[key] = HeadsetControlState.unknown().withKnown(.assumed, value: 1, basis: .restored, at: 0)
+        XCTAssertNil(eq.current(states))
+        states[key] = nil
+        XCTAssertNil(eq.current(states))
+        bands[0].pluginIdentifier = "some.other.plugin"
+        XCTAssertNil(BathysEQ(controls: bands))
+    }
+
+    func testPresetsValidateAllBandsBeforeChangingAny() throws {
+        let eq = try XCTUnwrap(BathysEQ(controls: sliders()))
+        let flat = [Double](repeating: 0, count: 5)
+        XCTAssertTrue(eq.changes(from: nil, to: flat).isEmpty)
+        XCTAssertTrue(eq.changes(from: flat, to: flat).isEmpty)
+        XCTAssertTrue(eq.changes(from: flat, to: [1, 2, 3, 4]).isEmpty)
+        for invalid in [6.5, -7, 0.25, Double.nan] {
+            XCTAssertTrue(eq.changes(from: flat, to: [1, 2, 3, 4, invalid]).isEmpty)
+        }
+        let changes = eq.changes(from: flat, to: [0, -6, 0, 0.5, 0])
+        XCTAssertEqual(changes.map { $0.0.identifier }, ["eq-band-2", "eq-band-4"])
+        XCTAssertEqual(changes.map { $0.1.doubleValue }, [-6, 0.5])
+    }
+}

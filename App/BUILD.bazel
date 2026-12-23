@@ -149,7 +149,10 @@ macos_application(
         ":build_info_plist",
     ],
     minimum_os_version = "14.2",
-    resources = glob(["Resources/**"]) + [":third_party_notices"],
+    resources = glob(["Resources/**"]) + [
+        ":third_party_notices",
+        "//:docs/plugins/focal-bathys.bbplugin",
+    ],
     deps = [
         ":AppLib",
         "//:optional_codecs",
@@ -164,6 +167,7 @@ swift_test(
         "Sources/Studio/Model/JSONValue.swift",
         "Sources/Studio/Model/PluginDraft.swift",
         "Sources/Studio/Model/PluginDraftCodec.swift",
+        "Sources/Views/Plugins/BathysEQ.swift",
         "Tests/PluginDraftTests.swift",
     ],
     copts = ["-swift-version", "5"],

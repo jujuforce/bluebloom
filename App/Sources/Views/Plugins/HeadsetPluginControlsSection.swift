@@ -21,6 +21,7 @@ struct HeadsetPluginControlsCard: View {
     let canConnect: Bool
     var startsExpanded: Bool = false
     var showsHeader: Bool = true
+    let bathysEQ: BathysEQ?
     let actions: PluginControlsActions
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -41,6 +42,7 @@ struct HeadsetPluginControlsCard: View {
         canConnect: Bool,
         startsExpanded: Bool = false,
         showsHeader: Bool = true,
+        bathysEQ: BathysEQ? = nil,
         actions: PluginControlsActions
     ) {
         self.controls = controls
@@ -56,6 +58,7 @@ struct HeadsetPluginControlsCard: View {
         self.canConnect = canConnect
         self.startsExpanded = startsExpanded
         self.showsHeader = showsHeader
+        self.bathysEQ = bathysEQ
         self.actions = actions
         _expanded = State(initialValue: startsExpanded)
     }
@@ -177,6 +180,10 @@ struct HeadsetPluginControlsCard: View {
                     actionResult: actionResults[control.key],
                     actions: actions
                 )
+                if let bathysEQ, control.key == bathysEQ.lastBandKey {
+                    BathysEQPresetsView(eq: bathysEQ, states: states, setValue: actions.setValue)
+                        .disabled(runningActions.contains(bathysEQ.resetKey))
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -272,8 +279,9 @@ struct HeadsetPluginControlsSection: View {
                 )
             }
         }()
+        let controls = model.activeControls
         HeadsetPluginControlsCard(
-            controls: model.activeControls,
+            controls: controls,
             buttonCommands: buttonItems,
             bannerEvents: model.visibleHealthEvents.map(PluginBannerEvent.init),
             retryingBannerKeys: model.retryingHealthKeys,
@@ -285,6 +293,7 @@ struct HeadsetPluginControlsSection: View {
             reachable: reachable,
             canConnect: model.canConnect,
             startsExpanded: startsExpanded,
+            bathysEQ: Snapshot.isActive ? nil : BathysEQ(controls: controls),
             actions: PluginControlsActions(
                 setValue: { value, control in model.setControlValue(value, for: control) },
                 runAction: { control in model.runAction(control) },

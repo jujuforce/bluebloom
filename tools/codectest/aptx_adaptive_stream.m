@@ -76,6 +76,7 @@ static NSData *Element(const uint8_t *vendor, size_t length) {
     return element;
 }
 
+// Also observed byte for byte on a Focal Bathys MG (SEID 9). See docs/bathys-mg.md.
 static NSData *Px7Caps(void) {
     static const uint8_t caps[] = { 0xD7, 0x00, 0x00, 0x00, 0xAD, 0x00, 0x19, 0x0A, 0x37, 0x6A, 0x00, 0xAF, 0x64, 0x4B, 0x00, 0x00, 0xAA };
     return Element(caps, sizeof caps);
@@ -300,7 +301,7 @@ static void TestR1Configuration(void) {
     printf("R1 configuration\n");
     A2DPCodec *codec = Codec();
     NSData *px7 = Px7Caps();
-    Check([[codec sampleRatesInCapability:px7] isEqualToArray:@[@48000]], @"Px7 S2e: 48 kHz only (%@)",
+    Check([[codec sampleRatesInCapability:px7] isEqualToArray:@[@48000]], @"Px7 S2e and Focal Bathys MG: 48 kHz only (%@)",
           [[codec sampleRatesInCapability:px7] componentsJoinedByString:@","]);
     static const uint8_t expectedVendor[] = { 0xD7, 0x00, 0x00, 0x00, 0xAD, 0x00, 0x12, 0x02, 0x50, 0x6A, 0x64, 0xAF, 0x64, 0x4B, 0x00, 0x00, 0xAA };
     NSData *expected = Element(expectedVendor, sizeof expectedVendor);

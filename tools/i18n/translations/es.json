@@ -724,5 +724,11 @@
   "Pause Bluetooth when silent": "Pausar Bluetooth en silencio",
   "Pausing saves headphone battery. A longer wait keeps the start of sound from being cut off after a quiet moment, such as in a call.": "Pausar ahorra batería de los auriculares. Una espera más larga evita que se corte el inicio del sonido tras un momento de silencio, como en una llamada.",
   "Sends SBC and aptX in shorter packets while a Bluetooth LE mouse or trackpad is connected. On by default; a change applies right away, without reconnecting.": "Envía SBC y aptX en paquetes más cortos mientras haya conectado un ratón o trackpad Bluetooth LE. Activado por defecto; los cambios se aplican al momento, sin reconectar.",
-  "Short packets with a Bluetooth LE mouse": "Paquetes cortos con un ratón Bluetooth LE"
+  "Short packets with a Bluetooth LE mouse": "Paquetes cortos con un ratón Bluetooth LE",
+  "Apply": "Aplicar",
+  "EQ presets": "Preajustes de EQ",
+  "Preset name": "Nombre del preajuste",
+  "Select a preset": "Selecciona un preajuste",
+  "Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.": "Probado con los Bathys originales. La compatibilidad con los Bathys MG está sin verificar. Activa el complemento por separado después de instalarlo.",
+  "Waiting for all five EQ bands.": "Esperando las cinco bandas del ecualizador."
 }

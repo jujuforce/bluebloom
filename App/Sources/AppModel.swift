@@ -1394,7 +1394,8 @@ final class AppModel {
                 alert.addButton(withTitle: String(localized: "Cancel"))
                 let current = settings.activeDevice.flatMap { address in devices.devices.first { $0.address == address } }
                 var offered: BluetoothDevice?
-                if let current, pluginFits(plugin, device: current) == true, !devices.record(current.address).plugins.contains(plugin.identifier) {
+                if plugin.identifier != BathysEQ.pluginID, let current, pluginFits(plugin, device: current) == true,
+                   !devices.record(current.address).plugins.contains(plugin.identifier) {
                     offered = current
                     alert.showsSuppressionButton = true
                     alert.suppressionButton?.title = String(localized: "Use with “\(current.name)”")

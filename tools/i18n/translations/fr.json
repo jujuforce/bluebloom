@@ -724,5 +724,11 @@
   "Pause Bluetooth when silent": "Mettre le Bluetooth en pause en cas de silence",
   "Pausing saves headphone battery. A longer wait keeps the start of sound from being cut off after a quiet moment, such as in a call.": "La pause économise la batterie du casque. Une attente plus longue évite que le début du son soit coupé après un moment de silence, comme pendant un appel.",
   "Sends SBC and aptX in shorter packets while a Bluetooth LE mouse or trackpad is connected. On by default; a change applies right away, without reconnecting.": "Envoie le SBC et l’aptX en paquets plus courts lorsqu’une souris ou un trackpad Bluetooth LE est connecté. Activé par défaut ; toute modification s’applique aussitôt, sans reconnexion.",
-  "Short packets with a Bluetooth LE mouse": "Paquets courts avec une souris Bluetooth LE"
+  "Short packets with a Bluetooth LE mouse": "Paquets courts avec une souris Bluetooth LE",
+  "Apply": "Appliquer",
+  "EQ presets": "Préréglages EQ",
+  "Preset name": "Nom du préréglage",
+  "Select a preset": "Choisir un préréglage",
+  "Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.": "Testé sur le Bathys d’origine. La compatibilité avec le Bathys MG reste à vérifier. Activez le module séparément après l’installation.",
+  "Waiting for all five EQ bands.": "En attente des cinq bandes de l’égaliseur."
 }
