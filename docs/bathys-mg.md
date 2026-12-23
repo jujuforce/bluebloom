@@ -75,10 +75,27 @@ Treat 48 kHz as the supported Bluetooth rate for this pair. After any official u
 
 [Blue Bloom 1.2.0](https://github.com/jonathanlu98/bluebloom/releases/tag/v1.2.0) reports hardware testing on the original Bathys. On one Bathys MG running 2.0.6, the owner confirmed that changing ANC mode, ANC intensity and logo brightness works. Two sets of readings matched for those controls, the custom EQ switch and all five EQ bands. EQ writes remain unverified on the headphones.
 
-**A Blue Bloom preset saves five gains only.** The [Bathys profile](plugins/focal-bathys.bbplugin) version 1.0.1 preserves the Dynamic (Dynamique) gains of +2.0, −0.8, +2.0, +1.6 and +2.0 dB. Version 1.0.0 rounded bands 2 and 4 to −1 and +1.5 dB. A previously saved preset keeps those rounded values. To capture the original gains again, select Dynamique in Focal & Naim before connecting. Use that app to restore the full factory curve, including filter types, frequencies, Q and global gain.
+### Protecting Dynamic (Dynamique)
 
-1. In **Settings › Plugins**, select **Install** or **Update** next to Focal Bathys. A new installation starts disabled. Updating preserves the current switch setting. On older builds without **Update**, disable the Bathys plugin, import the linked file with **Install Plugin…**, then enable it again to refresh the readings.
-2. Enabling the profile for a pair of headphones allows connection-time queries for ANC mode, strength, logo brightness, custom EQ and all five bands. Wait for the readings before changing a setting. If they fail, disable the profile.
-3. Expand **Controls** in the menu bar. The five sliders cover −6 to +6 dB in 0.1 dB steps. **Save** stores the five confirmed levels under a unique name in this Mac user's preferences. **Apply** sends only the changed bands. Enable custom EQ separately to hear the curve. **Delete** removes a saved curve locally. A communication failure during Apply can leave a partial change, so check the readings afterward.
+1. In **Settings › Plugins**, install or update the [Bathys profile](plugins/focal-bathys.bbplugin) and enable it for the headphones. Updating keeps the current switch setting. The lock and verifier require this fork's updated app.
+2. Expand **Controls** in the menu bar. **Protect Focal EQ** starts on for headphones named Bathys MG or Focal Bathys MG. It hides and blocks the bundled plugin's EQ toggle, sliders, gain presets and reset. ANC and logo controls stay available. The lock applies to Blue Bloom's controls only. Other apps can still change the curve.
+3. Choose **Check EQ** to read 23 values. The check compares EQ enabled, bank 1, −2 dB global gain and the four fields of each band below. A missing or malformed response leaves the result inconclusive. The result describes the last check. Run it again after changing settings in another app.
+4. To restore the curve, select **Dynamic** in **Focal & Naim**, then check again. Blue Bloom never automatically reapplies it.
+
+Focal describes Dynamic as close to the Harman target. These values come from the MG factory preset in Focal & Naim 8.3.2 and two matching readbacks. The original Bathys uses a different curve. The check compares raw values, including the exact Q readings.
+
+| Band | Filter ID | Frequency | Gain | Nominal Q | Raw Q |
+|---|---:|---:|---:|---:|---:|
+| 1 | 10 | 80 Hz | +2.0 dB | 1 | 4096 |
+| 2 | 13 | 325 Hz | −0.8 dB | 1.4 | 5732 |
+| 3 | 13 | 920 Hz | +2.0 dB | 0.8 | 3276 |
+| 4 | 13 | 4,500 Hz | +1.6 dB | 1.2 | 4914 |
+| 5 | 11 | 11,000 Hz | +2.0 dB | 1 | 4096 |
+
+### Manual gain edits
+
+Turning off protection exposes manual controls for the current connection. Protection returns when the link drops or the plugin controls reload. A Blue Bloom gain preset saves the five band gains only. **Apply** writes changed gains, and a communication failure can leave a partial change. Resetting the gains to zero leaves the filter settings and global gain in place.
+
+Profile 1.0.2 uses numbered bands because frequencies vary with the Focal preset. The sliders cover −6 to +6 dB in 0.1 dB steps since version 1.0.1. Presets saved with 1.0.0 keep their rounded gains.
 
 Offline verification uses `bazel test //tools/codectest:headset_bathys //tools/codectest:headset_controls //tools/codectest:aptx_adaptive_stream //App:plugin_draft_test`.

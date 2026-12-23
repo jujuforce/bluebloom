@@ -730,5 +730,15 @@
   "Preset name": "프리셋 이름",
   "Select a preset": "프리셋 선택",
   "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": "Bathys MG에서 ANC 모드, ANC 강도 및 로고 밝기를 테스트했습니다. EQ 변경은 아직 확인되지 않았습니다. 설치 후 플러그인을 별도로 활성화하세요.",
-  "Waiting for all five EQ bands.": "EQ 5개 밴드의 값을 기다리는 중입니다."
+  "Waiting for all five EQ bands.": "EQ 5개 밴드의 값을 기다리는 중입니다.",
+  "Protect Focal EQ": "Focal EQ 보호",
+  "Dynamic": "다이내믹",
+  "Check EQ": "EQ 확인",
+  "Checking all 23 values…": "23개 값을 모두 확인하는 중…",
+  "All 23 values matched at the last check.": "마지막 확인 시 23개 값이 모두 일치했습니다.",
+  "Different EQ. Select Dynamic in Focal & Naim, then check again.": "EQ가 다릅니다. Focal & Naim에서 ‘다이내믹’을 선택한 후 다시 확인하세요.",
+  "Couldn’t read all 23 values. Try again.": "23개 값을 모두 읽을 수 없었습니다. 다시 시도하세요.",
+  "EQ edits are locked in Blue Bloom. Use Focal & Naim to restore the full curve.": "Blue Bloom에서 EQ 편집이 잠겨 있습니다. 전체 곡선을 복원하려면 Focal & Naim을 사용하세요.",
+  "Gain presets": "게인 프리셋",
+  "These presets save only the five gains.": "이 프리셋은 5개 밴드의 게인만 저장합니다."
 }

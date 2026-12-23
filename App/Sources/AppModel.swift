@@ -1163,6 +1163,7 @@ final class AppModel {
     // The controller's controls follow the plugins switched on for its headphones
     private func refreshControls() {
         guard let controller = activeController, let address = settings.activeDevice else { return }
+        bathysSession.reset()
         let channel = controller.controlChannel
         channel.controls = headsetControls(for: address)
         // A control that left (its plugin switched off) is given its stored value again when it comes back
@@ -1438,6 +1439,7 @@ final class AppModel {
     // controller runs. Whether the link to the headphones is up for them (the controls are usable)
     private(set) var controlStates: [String: HeadsetControlState] = [:]
     private(set) var controlLinkUp = false
+    private let bathysSession = BathysDynamicEQ()
     // Most recent background automatic query failure (shown once at the top slot of the controls card)
     private(set) var controlReadFailure: HeadsetControlError?
     // Failures of automatic commands of the current headphones on this connection (HeadsetHealthMonitor), and the keys of
@@ -2051,6 +2053,7 @@ final class AppModel {
     }
 
     private func detachControls() {
+        bathysSession.reset()
         controlStates = [:]
         controlLinkUp = false
         controlReadFailure = nil
@@ -2065,7 +2068,10 @@ final class AppModel {
 
     private func refreshControlLink() {
         let up = activeController?.controlChannel.linkUp ?? false
-        if up != controlLinkUp { controlLinkUp = up }
+        if up != controlLinkUp {
+            controlLinkUp = up
+            if !up { bathysSession.reset() }
+        }
         if !up, controlReadFailure != nil { controlReadFailure = nil }
     }
 
@@ -2131,7 +2137,49 @@ final class AppModel {
     // The controls can be used: the link to the headphones is up, through Blue Bloom's session or macOS's connection
     var controlsAvailable: Bool { controlLinkUp }
 
+    // The original Bathys has a different factory curve. Do not offer the MG check on
+    // arbitrary devices just because their name matches the plugin's broad wildcard.
+    var bathysProtection: BathysDynamicEQ? {
+        guard !Snapshot.isActive, BathysDynamicEQ.supports(activeDevice?.name ?? activeController?.device.name),
+              activeControls.contains(where: { $0.key == BathysDynamicEQ.toggleKey }) else { return nil }
+        return bathysSession
+    }
+
+    var bathysEditing: Bool {
+        runningActions.contains(where: BathysDynamicEQ.isEQ) ||
+            controlStates.contains { BathysDynamicEQ.isEQ($0.key) && $0.value.pending == .writing }
+    }
+
+    func setBathysLocked(_ locked: Bool) {
+        guard let protection = bathysProtection, !bathysEditing, controlsAvailable,
+              protection.status != .checking else { return }
+        protection.setLocked(locked)
+        // Focal & Naim may have changed the curve while the controls were locked.
+        if !locked, let channel = activeController?.controlChannel {
+            for control in channel.controls where BathysDynamicEQ.isEQ(control.key) && control.canQuery {
+                // Retry a failed refresh with another read, never the last edit.
+                requestedValues[control.key] = nil
+                channel.queryControl(control.key)
+            }
+        }
+    }
+
+    func checkBathysEQ() {
+        guard let protection = bathysProtection, !bathysEditing, let controller = activeController,
+              controller.controlChannel.linkUp, BathysEQ(controls: controller.controlChannel.controls) != nil else { return }
+        protection.check { [weak self, weak controller] command, done in
+            guard let self, let controller, self.activeController === controller,
+                  controller.controlChannel.linkUp, self.bathysProtection != nil else { done(nil); return }
+            controller.controlChannel.runHook(command) { report in
+                MainActor.assumeIsolated {
+                    done(report.outcome == .OK ? report.reply : nil)
+                }
+            }
+        }
+    }
+
     func setControlValue(_ value: Any, for control: HeadsetControl) {
+        guard bathysProtection?.blocks(control.key) != true else { return }
         requestedValues[control.key] = value
         if Snapshot.isActive {
             guard let normalized = control.normalizedValue(value) else { return }
@@ -2149,6 +2197,7 @@ final class AppModel {
 
     // Retry next to a failed control: the value last asked for again, or a read when there was none
     func retryControl(_ control: HeadsetControl) {
+        guard bathysProtection?.blocks(control.key) != true else { return }
         clearControlError(control.key)
         if let value = requestedValues[control.key], control.write != nil {
             setControlValue(value, for: control)
@@ -2188,7 +2237,7 @@ final class AppModel {
 
     func runAction(_ control: HeadsetControl) {
         let key = control.key
-        guard !runningActions.contains(key) else { return }
+        guard bathysProtection?.blocks(key) != true, !runningActions.contains(key) else { return }
         if Snapshot.isActive {
             actionResults[key] = ActionResult(outcome: .sent, failure: .none, date: Date())
             return

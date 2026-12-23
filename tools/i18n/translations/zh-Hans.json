@@ -730,5 +730,15 @@
   "Preset name": "预设名称",
   "Select a preset": "选择预设",
   "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": "已在 Bathys MG 上测试降噪模式、降噪强度和标志亮度。均衡器调整尚未验证。安装后请单独启用插件。",
-  "Waiting for all five EQ bands.": "正在等待全部五个频段的均衡器数据。"
+  "Waiting for all five EQ bands.": "正在等待全部五个频段的均衡器数据。",
+  "Protect Focal EQ": "保护 Focal 均衡器",
+  "Dynamic": "动态",
+  "Check EQ": "检查均衡器",
+  "Checking all 23 values…": "正在检查全部 23 个数值…",
+  "All 23 values matched at the last check.": "上次检查时，全部 23 个数值均匹配。",
+  "Different EQ. Select Dynamic in Focal & Naim, then check again.": "均衡器设置不同。请在 Focal & Naim 中选择“动态”，然后重新检查。",
+  "Couldn’t read all 23 values. Try again.": "未能读取全部 23 个数值。请重试。",
+  "EQ edits are locked in Blue Bloom. Use Focal & Naim to restore the full curve.": "Blue Bloom 已锁定均衡器编辑功能。请使用 Focal & Naim 恢复完整曲线。",
+  "Gain presets": "增益预设",
+  "These presets save only the five gains.": "这些预设仅保存五个频段的增益。"
 }

@@ -730,5 +730,15 @@
   "Preset name": "Nombre del preajuste",
   "Select a preset": "Selecciona un preajuste",
   "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": "Se han probado el modo ANC, su intensidad y el brillo del logotipo en los Bathys MG. Queda por verificar el ajuste del ecualizador. Activa el complemento por separado después de instalarlo.",
-  "Waiting for all five EQ bands.": "Esperando las cinco bandas del ecualizador."
+  "Waiting for all five EQ bands.": "Esperando las cinco bandas del ecualizador.",
+  "Protect Focal EQ": "Proteger el EQ de Focal",
+  "Dynamic": "Dynamic",
+  "Check EQ": "Comprobar EQ",
+  "Checking all 23 values…": "Comprobando los 23 valores…",
+  "All 23 values matched at the last check.": "Los 23 valores coincidieron en la última comprobación.",
+  "Different EQ. Select Dynamic in Focal & Naim, then check again.": "El EQ es diferente. Selecciona «Dynamic» en Focal & Naim y vuelve a comprobarlo.",
+  "Couldn’t read all 23 values. Try again.": "No se pudieron leer los 23 valores. Inténtalo de nuevo.",
+  "EQ edits are locked in Blue Bloom. Use Focal & Naim to restore the full curve.": "Los cambios del EQ están bloqueados en Blue Bloom. Usa Focal & Naim para restaurar la curva completa.",
+  "Gain presets": "Preajustes de ganancia",
+  "These presets save only the five gains.": "Estos preajustes solo guardan las ganancias de las cinco bandas."
 }

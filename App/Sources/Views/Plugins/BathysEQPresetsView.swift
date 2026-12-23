@@ -24,7 +24,10 @@ struct BathysEQPresetsView: View {
         let changes = eq.changes(from: current, to: saved[selected])
         let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         VStack(alignment: .leading, spacing: 6) {
-            Text("EQ presets").font(.system(size: 12, weight: .medium))
+            Text("Gain presets").font(.system(size: 12, weight: .medium))
+            Text("These presets save only the five gains.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if !saved.isEmpty {
                 HStack(spacing: 6) {
                     if confirmingDelete {
@@ -37,7 +40,7 @@ struct BathysEQPresetsView: View {
                             confirmingDelete = false
                         }
                     } else {
-                        Picker("EQ presets", selection: $selected) {
+                        Picker("Gain presets", selection: $selected) {
                             Text("Select a preset").tag("")
                             ForEach(saved.keys.sorted(), id: \.self) { key in
                                 Text(verbatim: key).tag(key)

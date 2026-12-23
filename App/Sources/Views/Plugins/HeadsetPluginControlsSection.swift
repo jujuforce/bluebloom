@@ -22,6 +22,7 @@ struct HeadsetPluginControlsCard: View {
     var startsExpanded: Bool = false
     var showsHeader: Bool = true
     let bathysEQ: BathysEQ?
+    let bathysPanel: BathysDynamicEQView?
     let actions: PluginControlsActions
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -43,6 +44,7 @@ struct HeadsetPluginControlsCard: View {
         startsExpanded: Bool = false,
         showsHeader: Bool = true,
         bathysEQ: BathysEQ? = nil,
+        bathysPanel: BathysDynamicEQView? = nil,
         actions: PluginControlsActions
     ) {
         self.controls = controls
@@ -59,6 +61,7 @@ struct HeadsetPluginControlsCard: View {
         self.startsExpanded = startsExpanded
         self.showsHeader = showsHeader
         self.bathysEQ = bathysEQ
+        self.bathysPanel = bathysPanel
         self.actions = actions
         _expanded = State(initialValue: startsExpanded)
     }
@@ -173,16 +176,21 @@ struct HeadsetPluginControlsCard: View {
     private func rows(_ controls: [HeadsetControl]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             ForEach(controls, id: \.key) { control in
-                PluginControlRow(
-                    control: control,
-                    state: states[control.key] ?? .unknown(),
-                    isActionRunning: runningActions.contains(control.key),
-                    actionResult: actionResults[control.key],
-                    actions: actions
-                )
-                if let bathysEQ, control.key == bathysEQ.lastBandKey {
-                    BathysEQPresetsView(eq: bathysEQ, states: states, setValue: actions.setValue)
-                        .disabled(runningActions.contains(bathysEQ.resetKey))
+                if let bathysPanel, control.key == BathysDynamicEQ.toggleKey {
+                    bathysPanel
+                }
+                if bathysPanel?.protection.blocks(control.key) != true {
+                    PluginControlRow(
+                        control: control,
+                        state: states[control.key] ?? .unknown(),
+                        isActionRunning: runningActions.contains(control.key),
+                        actionResult: actionResults[control.key],
+                        actions: actions
+                    )
+                    if let bathysEQ, control.key == bathysEQ.lastBandKey {
+                        BathysEQPresetsView(eq: bathysEQ, states: states, setValue: actions.setValue)
+                            .disabled(runningActions.contains(bathysEQ.resetKey))
+                    }
                 }
             }
         }
@@ -294,6 +302,10 @@ struct HeadsetPluginControlsSection: View {
             canConnect: model.canConnect,
             startsExpanded: startsExpanded,
             bathysEQ: Snapshot.isActive ? nil : BathysEQ(controls: controls),
+            bathysPanel: model.bathysProtection.map {
+                BathysDynamicEQView(protection: $0, editing: model.bathysEditing,
+                                    setLocked: model.setBathysLocked, check: model.checkBathysEQ)
+            },
             actions: PluginControlsActions(
                 setValue: { value, control in model.setControlValue(value, for: control) },
                 runAction: { control in model.runAction(control) },

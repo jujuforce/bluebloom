@@ -730,5 +730,15 @@
   "Preset name": "預設名稱",
   "Select a preset": "選擇預設",
   "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": "已在 Bathys MG 上測試降噪模式、降噪強度和標誌亮度。等化器調整尚未驗證。安裝後請另行啟用外掛程式。",
-  "Waiting for all five EQ bands.": "正在等候全部五個頻段的等化器資料。"
+  "Waiting for all five EQ bands.": "正在等候全部五個頻段的等化器資料。",
+  "Protect Focal EQ": "保護 Focal 等化器",
+  "Dynamic": "動態",
+  "Check EQ": "檢查等化器",
+  "Checking all 23 values…": "正在檢查全部 23 個數值…",
+  "All 23 values matched at the last check.": "上次檢查時，全部 23 個數值均相符。",
+  "Different EQ. Select Dynamic in Focal & Naim, then check again.": "等化器設定不同。請在 Focal & Naim 中選取「動態」，然後重新檢查。",
+  "Couldn’t read all 23 values. Try again.": "無法讀取全部 23 個數值。請再試一次。",
+  "EQ edits are locked in Blue Bloom. Use Focal & Naim to restore the full curve.": "Blue Bloom 已鎖定等化器編輯功能。請使用 Focal & Naim 還原完整曲線。",
+  "Gain presets": "增益預設",
+  "These presets save only the five gains.": "這些預設僅儲存五個頻段的增益。"
 }

@@ -730,5 +730,15 @@
   "Preset name": "Nom du préréglage",
   "Select a preset": "Choisir un préréglage",
   "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": "Le mode ANC, son intensité et la luminosité du logo ont été testés sur le Bathys MG. Les modifications de l’égaliseur restent à vérifier. Activez le module séparément après l’installation.",
-  "Waiting for all five EQ bands.": "En attente des cinq bandes de l’égaliseur."
+  "Waiting for all five EQ bands.": "En attente des cinq bandes de l’égaliseur.",
+  "Protect Focal EQ": "Protéger l’EQ Focal",
+  "Dynamic": "Dynamique",
+  "Check EQ": "Vérifier l’EQ",
+  "Checking all 23 values…": "Vérification des 23 valeurs…",
+  "All 23 values matched at the last check.": "Les 23 valeurs correspondaient lors de la dernière vérification.",
+  "Different EQ. Select Dynamic in Focal & Naim, then check again.": "L’égalisation diffère. Sélectionnez « Dynamique » dans Focal & Naim, puis vérifiez à nouveau.",
+  "Couldn’t read all 23 values. Try again.": "Impossible de lire les 23 valeurs. Réessayez.",
+  "EQ edits are locked in Blue Bloom. Use Focal & Naim to restore the full curve.": "Les réglages de l’égaliseur sont verrouillés dans Blue Bloom. Utilisez Focal & Naim pour rétablir la courbe complète.",
+  "Gain presets": "Préréglages de gain",
+  "These presets save only the five gains.": "Ces préréglages enregistrent uniquement les gains des cinq bandes."
 }

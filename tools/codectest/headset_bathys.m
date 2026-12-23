@@ -69,10 +69,15 @@ static void TestControls(HeadsetPlugin *plugin) {
     HeadsetControl *reset = [plugin controlWithIdentifier:@"eq-reset-flat"];
     HeadsetCommand *action = reset.actionCommand;
     Check(reset.kind == HeadsetControlKindAction && reset.onConnect == HeadsetControlOnConnectNothing &&
-          action.trigger == HeadsetCommandTriggerButton && action.steps.count == 10, @"flat EQ reset is manual");
+          action.trigger == HeadsetCommandTriggerButton && action.steps.count == 10, @"band gain reset is manual");
+    Check([reset.name containsString:@"5 band gains"] && [reset.confirm containsString:@"0 dB"] &&
+          [reset.confirm containsString:@"filter"] && [reset.confirm containsString:@"global gain"],
+          @"reset confirms that only the five band gains will be overwritten");
     for (int i = 1; i <= 5; i++) {
         NSString *identifier = [NSString stringWithFormat:@"eq-band-%d", i];
         HeadsetControl *band = [plugin controlWithIdentifier:identifier];
+        Check([band.name isEqualToString:[NSString stringWithFormat:@"EQ Band %d", i]],
+              [identifier stringByAppendingString:@" does not assume a fixed frequency or range"]);
         Check(band.kind == HeadsetControlKindSlider && band.minimum == -6 && band.maximum == 6 &&
               band.step == 0.1 && [band.unit isEqualToString:@"dB"],
               [identifier stringByAppendingString:@" covers -6 to +6 dB in 0.1 dB steps"]);

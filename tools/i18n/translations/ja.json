@@ -730,5 +730,15 @@
   "Preset name": "プリセット名",
   "Select a preset": "プリセットを選択",
   "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": "Bathys MG で ANC モード、ANC の強さ、ロゴの明るさをテスト済みです。EQ の変更は未確認です。インストール後にプラグインを別途有効にしてください。",
-  "Waiting for all five EQ bands.": "EQ の 5 バンドの値を取得中です。"
+  "Waiting for all five EQ bands.": "EQ の 5 バンドの値を取得中です。",
+  "Protect Focal EQ": "Focal の EQ を保護",
+  "Dynamic": "ダイナミック",
+  "Check EQ": "EQ を確認",
+  "Checking all 23 values…": "23 項目すべてを確認中…",
+  "All 23 values matched at the last check.": "前回の確認では 23 項目すべての値が一致しました。",
+  "Different EQ. Select Dynamic in Focal & Naim, then check again.": "EQ が異なります。Focal & Naim で「ダイナミック」を選択してから、もう一度確認してください。",
+  "Couldn’t read all 23 values. Try again.": "23 項目すべての値を読み取れませんでした。もう一度お試しください。",
+  "EQ edits are locked in Blue Bloom. Use Focal & Naim to restore the full curve.": "Blue Bloom では EQ の編集がロックされています。カーブ全体を復元するには Focal & Naim を使用してください。",
+  "Gain presets": "ゲインのプリセット",
+  "These presets save only the five gains.": "このプリセットに保存されるのは 5 バンドのゲインのみです。"
 }
