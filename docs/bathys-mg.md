@@ -6,7 +6,7 @@ On the Bathys MG examined here, Blue Bloom configured aptX Adaptive R1 at **48 k
 
 ### Evidence from an existing Bluetooth session
 
-The Mac recorded four matching remote version events. The [Bluetooth SIG assigned numbers](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Assigned_Numbers/out/en/index-en.html) identify manufacturer `0x000A` as Qualcomm Technologies International and LMP version `0x0B` as Bluetooth 5.2. The [LMP subversion](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html#UUID-81ed98a1-98b1-dae5-a3f5-bb7bc69d39b7) `0x3926` is vendor-defined. The exact chip and Focal firmware release remain unknown.
+The Mac recorded four matching remote version events. The [Bluetooth SIG assigned numbers](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Assigned_Numbers/out/en/index-en.html) identify manufacturer `0x000A` as Qualcomm Technologies International and LMP version `0x0B` as Bluetooth 5.2. The [LMP subversion](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html#UUID-81ed98a1-98b1-dae5-a3f5-bb7bc69d39b7) `0x3926` is vendor-defined. These fields identify neither the exact chip nor the firmware version installed on the headset.
 
 The AVDTP capability on SEID 9 had this 40-byte vendor payload, identical to the existing [R1 test vector](../tools/codectest/aptx_adaptive_stream.m).
 
@@ -27,7 +27,13 @@ The fork requires both R2 and a 96 kHz flag to offer 96 kHz. Changing bitrate or
 
 ## Firmware
 
-[Focal's Bathys MG FAQ](https://www.focal.com/products/bathys-mg) directs owners to the Focal & Naim app for updates. No public standalone MG firmware package or official statement promising 96 kHz Bluetooth playback was found. After any future official update, compare a fresh capability report with the payload above. Checking the actual configured rate also matters.
+[Focal's Bathys MG FAQ](https://www.focal.com/products/bathys-mg) directs owners to the Focal & Naim app for updates. The app's [public MG release manifest](https://s3.eu-central-1.amazonaws.com/com.naimaudio.firmware/Headphones/index_Release-BathysMg.xml) listed **2.0.5** dated **14 February 2025** when checked. It names full and partial packages for each of the Amazon and Google voice assistants. Use the app to check what applies to a particular headset.
+
+All four 2.0.5 packages carry the target label `QCC512Xx` in the `APPUHDR5` header. The label alone cannot establish the exact chip. [Qualcomm's QCC5100 brief, page 2](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/87-CF482-1.pdf#page=2) lists Bluetooth 5.1 for QCC512x and limits its 96 kHz aptX Adaptive claim to other variants. The observed MG controller reports Bluetooth 5.2.
+
+Each package contains two aptX Adaptive capability templates in part 9. Both use a zero extension byte. Their rate bytes (`0x18` and `0x19`) each have the 48 kHz flag and neither 96 kHz flag. Both full packages also name the aptX Adaptive decoder and demultiplexer. The templates have zeroed latency data where the actual reply has populated fields. The live capability and the negotiated stream remain the best evidence of what the headphones support.
+
+After any official update, compare a fresh capability report with the payload above and check the actual configured rate.
 
 ## Optional controls
 
