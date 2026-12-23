@@ -729,6 +729,6 @@
   "EQ presets": "均衡器预设",
   "Preset name": "预设名称",
   "Select a preset": "选择预设",
-  "Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.": "已在初代 Bathys 上测试。尚未验证与 Bathys MG 的兼容性。安装后请单独启用插件。",
+  "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": "已在 Bathys MG 上测试降噪模式、降噪强度和标志亮度。均衡器调整尚未验证。安装后请单独启用插件。",
   "Waiting for all five EQ bands.": "正在等待全部五个频段的均衡器数据。"
 }

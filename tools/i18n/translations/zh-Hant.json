@@ -729,6 +729,6 @@
   "EQ presets": "等化器預設",
   "Preset name": "預設名稱",
   "Select a preset": "選擇預設",
-  "Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.": "已在初代 Bathys 上測試。尚未驗證與 Bathys MG 的相容性。安裝後請另行啟用外掛程式。",
+  "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": "已在 Bathys MG 上測試降噪模式、降噪強度和標誌亮度。等化器調整尚未驗證。安裝後請另行啟用外掛程式。",
   "Waiting for all five EQ bands.": "正在等候全部五個頻段的等化器資料。"
 }

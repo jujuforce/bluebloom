@@ -131,10 +131,20 @@ struct PluginsSettingsPane: View {
         }
     }
 
+    // Installed profiles are independent copies. Offer a newer bundled version through
+    // the same confirmation as a file import, preserving any local edits until accepted.
+    @MainActor private static let bundledBathys: (url: URL, version: String)? = {
+        guard let url = Bundle.main.url(forResource: "focal-bathys", withExtension: PluginStore.fileExtension),
+              let data = try? Data(contentsOf: url), case .success(let plugin) = PluginStore.read(data),
+              plugin.identifier == BathysEQ.pluginID else { return nil }
+        return (url, plugin.version)
+    }()
+
     @ViewBuilder
     private var installedSections: some View {
         let failedPlugins = failedPluginIDs
         let listed = listedPluginIDs
+        let bathys = model.plugins.plugin(BathysEQ.pluginID)
         Section {
             if model.plugins.plugins.isEmpty {
                 Text("No plugins installed. Drop a .bbplugin file here, or choose one.")
@@ -180,18 +190,25 @@ struct PluginsSettingsPane: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
 
-        if !model.plugins.allStoredIDs.contains(BathysEQ.pluginID),
-           let url = Bundle.main.url(forResource: "focal-bathys", withExtension: PluginStore.fileExtension) {
+        if let bundled = Self.bundledBathys,
+           !model.plugins.allStoredIDs.contains(BathysEQ.pluginID) ||
+           bathys.map({ HeadsetPlugin.compareVersion($0.version, to: bundled.version) == .orderedAscending }) == true {
             Section {
                 HStack {
-                    Text(verbatim: "Focal Bathys")
+                    Text(verbatim: "Focal Bathys \(bundled.version)")
                     Spacer()
-                    Button("Install") { open(url) }
+                    if bathys == nil {
+                        Button("Install") { open(bundled.url) }
+                    } else {
+                        Button("Update") { open(bundled.url) }
+                    }
                 }
             } footer: {
-                Text("Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if bathys == nil {
+                    Text("ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
 

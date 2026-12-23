@@ -74,12 +74,13 @@ static void TestControls(HeadsetPlugin *plugin) {
         NSString *identifier = [NSString stringWithFormat:@"eq-band-%d", i];
         HeadsetControl *band = [plugin controlWithIdentifier:identifier];
         Check(band.kind == HeadsetControlKindSlider && band.minimum == -6 && band.maximum == 6 &&
-              band.step == 0.5 && [band.unit isEqualToString:@"dB"],
-              [identifier stringByAppendingString:@" covers -6 to +6 dB in half-dB steps"]);
+              band.step == 0.1 && [band.unit isEqualToString:@"dB"],
+              [identifier stringByAppendingString:@" covers -6 to +6 dB in 0.1 dB steps"]);
         CheckQuery(band, [NSString stringWithFormat:@"02 9A 01 %d2", i]);
-        // Signed big-endian gain, 60 units per dB. Exercise both limits and a negative half-step.
-        for (NSNumber *gain in @[@-6, @-0.5, @6]) {
-            unsigned raw = (uint16_t)(int)(gain.doubleValue * 60);
+        // Each tenth of a dB is exactly six signed wire units, including -0.8 and +1.6 dB.
+        for (int tenths = -60; tenths <= 60; tenths++) {
+            NSNumber *gain = @(tenths / 10.0);
+            unsigned raw = (uint16_t)(tenths * 6);
             CheckValue(band, gain, [NSString stringWithFormat:@"02 1A 01 %d2 %02X %02X 01", i, raw >> 8, raw & 255],
                        [NSString stringWithFormat:@"FF 01 00 05 00 0A 82 9A 00 01 %d2 %02X %02X", i, raw >> 8, raw & 255]);
         }

@@ -799,6 +799,33 @@ static void TestRefreshControlsAndAutoQuery(void) {
     channel.controls = [coupled.controls arrayByAddingObjectsFromArray:extra.controls];
     [clock advance:1];
     Check(headphones.received.count == beforeNoop, @"re-setting existing controls while linkUp does not re-query");
+
+    // Replacing a profile can refine the slider step without changing the control key.
+    HeadsetPlugin *updated = CoupledPlugin(@"test.coupled");
+    [updated controlWithIdentifier:@"eq-band-1"].step = 0.1;
+    [updated controlWithIdentifier:@"eq-band-2"].step = 0.1;
+    headphones.replies[band1Key] = Hex(@"A1 03");
+    channel.controls = [updated.controls arrayByAddingObjectsFromArray:extra.controls];
+    Check([channel stateForControl:band1Key].known == HeadsetControlKnownUnknown,
+          @"the previous rounded reading cannot be saved during a profile update");
+    [clock advance:1];
+    Check(headphones.received.count == beforeNoop + 1 && [headphones.identifiers.lastObject isEqual:@"test.coupled/eq-band-1#query"] &&
+          [[channel stateForControl:band1Key].value isEqual:@3],
+          @"only the changed slider with onConnect query gets a new reading");
+
+    // A read already in flight will be decoded with the new profile. If it fails, clearing
+    // the error must not expose the old profile's value as confirmed again.
+    headphones.respond = ^HeadsetCommandReport *(HeadsetCommand *command) {
+        return Report(HeadsetCommandOutcomeFailed, HeadsetFailureNoReply, nil);
+    };
+    [channel queryControl:band1Key];
+    [clock advance:0.01];
+    channel.controls = [coupled.controls arrayByAddingObjectsFromArray:extra.controls];
+    Check([channel stateForControl:band1Key].pending == HeadsetControlPendingQuerying, @"keeps the active read");
+    [clock advance:1];
+    [channel clearErrorForControl:band1Key];
+    Check(headphones.received.count == beforeNoop + 2 && [channel stateForControl:band1Key].known == HeadsetControlKnownUnknown,
+          @"a failed read during a step change leaves the band unknown without a duplicate query");
 }
 
 #pragma mark Automatic query degradation & circuit breaker

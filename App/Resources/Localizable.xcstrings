@@ -30124,48 +30124,48 @@
         }
       }
     },
-    "Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.": {
+    "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mit dem ursprünglichen Bathys getestet. Die Kompatibilität mit dem Bathys MG ist ungeprüft. Aktivieren Sie das Plugin nach der Installation separat."
+            "value": "ANC-Modus, ANC-Stärke und Logohelligkeit wurden am Bathys MG getestet. Änderungen am Equalizer sind ungeprüft. Aktivieren Sie das Plugin nach der Installation separat."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Probado con los Bathys originales. La compatibilidad con los Bathys MG está sin verificar. Activa el complemento por separado después de instalarlo."
+            "value": "Se han probado el modo ANC, su intensidad y el brillo del logotipo en los Bathys MG. Queda por verificar el ajuste del ecualizador. Activa el complemento por separado después de instalarlo."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Testé sur le Bathys d’origine. La compatibilité avec le Bathys MG reste à vérifier. Activez le module séparément après l’installation."
+            "value": "Le mode ANC, son intensité et la luminosité du logo ont été testés sur le Bathys MG. Les modifications de l’égaliseur restent à vérifier. Activez le module séparément après l’installation."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "初代 Bathys でテスト済みです。Bathys MG との互換性は未確認です。インストール後にプラグインを別途有効にしてください。"
+            "value": "Bathys MG で ANC モード、ANC の強さ、ロゴの明るさをテスト済みです。EQ の変更は未確認です。インストール後にプラグインを別途有効にしてください。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "기존 Bathys에서 테스트했습니다. Bathys MG와의 호환성은 확인되지 않았습니다. 설치 후 플러그인을 별도로 활성화하세요."
+            "value": "Bathys MG에서 ANC 모드, ANC 강도 및 로고 밝기를 테스트했습니다. EQ 변경은 아직 확인되지 않았습니다. 설치 후 플러그인을 별도로 활성화하세요."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已在初代 Bathys 上测试。尚未验证与 Bathys MG 的兼容性。安装后请单独启用插件。"
+            "value": "已在 Bathys MG 上测试降噪模式、降噪强度和标志亮度。均衡器调整尚未验证。安装后请单独启用插件。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已在初代 Bathys 上測試。尚未驗證與 Bathys MG 的相容性。安裝後請另行啟用外掛程式。"
+            "value": "已在 Bathys MG 上測試降噪模式、降噪強度和標誌亮度。等化器調整尚未驗證。安裝後請另行啟用外掛程式。"
           }
         }
       }

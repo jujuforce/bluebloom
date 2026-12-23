@@ -483,7 +483,7 @@ typedef NS_ENUM(NSInteger, OperationKind) {
 }
 
 - (void)setControls:(NSArray<HeadsetControl *> *)controls {
-    NSSet<NSString *> *previousKeys = [NSSet setWithArray:_byKey.allKeys];
+    NSDictionary<NSString *, HeadsetControl *> *previous = _byKey;
     NSMutableDictionary<NSString *, HeadsetControl *> *byKey = [NSMutableDictionary dictionary];
     for (HeadsetControl *control in controls) {
         if (control.hasState || control.kind == HeadsetControlKindAction) byKey[control.key] = control;
@@ -510,9 +510,20 @@ typedef NS_ENUM(NSInteger, OperationKind) {
     if (!anyQueryable) [self clearReadFailure];
     if (_linkUp) {
         for (NSString *key in [byKey.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-            if ([previousKeys containsObject:key]) continue;
             HeadsetControl *control = byKey[key];
             if (!control.hasState || control.onConnect != HeadsetControlOnConnectQuery || !control.canQuery) continue;
+            HeadsetControl *old = previous[key];
+            if (old) {
+                // A profile update can change the precision of the same slider. Discard its
+                // rounded reading before a preset can save it and read the original again.
+                if (!old.isNumeric || !control.isNumeric || old.step == control.step) continue;
+                HeadsetControlState *state = [self stateForControl:key];
+                if (state.pending == HeadsetControlPendingWriting) continue;
+                [self setState:[state stateWithKnown:HeadsetControlKnownUnknown value:nil basis:HeadsetControlBasisNone at:_clock.now] forKey:key];
+                [_lastValues removeObjectForKey:key];
+                // An in-flight query already decodes its reply with the new control.
+                if (state.pending == HeadsetControlPendingQuerying) continue;
+            }
             if ([self stateForControl:key].known == HeadsetControlKnownUnknown) [self enqueueQuery:control automatic:YES];
         }
     }

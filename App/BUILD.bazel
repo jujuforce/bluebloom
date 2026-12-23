@@ -171,5 +171,6 @@ swift_test(
         "Tests/PluginDraftTests.swift",
     ],
     copts = ["-swift-version", "5"],
+    data = ["//:docs/plugins/focal-bathys.bbplugin"],
     deps = ["//Engine"],
 )

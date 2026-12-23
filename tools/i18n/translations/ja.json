@@ -729,6 +729,6 @@
   "EQ presets": "EQ プリセット",
   "Preset name": "プリセット名",
   "Select a preset": "プリセットを選択",
-  "Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.": "初代 Bathys でテスト済みです。Bathys MG との互換性は未確認です。インストール後にプラグインを別途有効にしてください。",
+  "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": "Bathys MG で ANC モード、ANC の強さ、ロゴの明るさをテスト済みです。EQ の変更は未確認です。インストール後にプラグインを別途有効にしてください。",
   "Waiting for all five EQ bands.": "EQ の 5 バンドの値を取得中です。"
 }

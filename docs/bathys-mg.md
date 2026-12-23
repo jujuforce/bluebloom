@@ -73,12 +73,12 @@ Treat 48 kHz as the supported Bluetooth rate for this pair. After any official u
 
 ## Optional controls
 
-[Blue Bloom 1.2.0](https://github.com/jonathanlu98/bluebloom/releases/tag/v1.2.0) reports hardware testing on the original Bathys. On one Bathys MG running 2.0.6, the [bundled profile's](plugins/focal-bathys.bbplugin) read requests for ANC, strength, logo, EQ enable and all five band gains returned matching responses twice through the CLI. Writes and the complete plugin UI remain unverified on this pair.
+[Blue Bloom 1.2.0](https://github.com/jonathanlu98/bluebloom/releases/tag/v1.2.0) reports hardware testing on the original Bathys. On one Bathys MG running 2.0.6, the owner confirmed that changing ANC mode, ANC intensity and logo brightness works. Two sets of readings matched for those controls, the custom EQ switch and all five EQ bands. EQ writes remain unverified on the headphones.
 
-**A Blue Bloom preset saves five gains only.** Focal's Dynamic preset also changes filter types, frequencies, Q and global gain. Some gains fall between the sliders' half-decibel steps. Use Focal & Naim to select the original factory curve.
+**A Blue Bloom preset saves five gains only.** The [Bathys profile](plugins/focal-bathys.bbplugin) version 1.0.1 preserves the Dynamic (Dynamique) gains of +2.0, −0.8, +2.0, +1.6 and +2.0 dB. Version 1.0.0 rounded bands 2 and 4 to −1 and +1.5 dB. A previously saved preset keeps those rounded values. To capture the original gains again, select Dynamique in Focal & Naim before connecting. Use that app to restore the full factory curve, including filter types, frequencies, Q and global gain.
 
-1. In **Settings › Plugins**, select **Install** next to Focal Bathys. Installation leaves the new profile disabled.
+1. In **Settings › Plugins**, select **Install** or **Update** next to Focal Bathys. A new installation starts disabled. Updating preserves the current switch setting. On older builds without **Update**, disable the Bathys plugin, import the linked file with **Install Plugin…**, then enable it again to refresh the readings.
 2. Enabling the profile for a pair of headphones allows connection-time queries for ANC mode, strength, logo brightness, custom EQ and all five bands. Wait for the readings before changing a setting. If they fail, disable the profile.
-3. Expand **Controls** in the menu bar. The five sliders cover −6 to +6 dB in 0.5 dB steps. **Save** stores the five confirmed levels under a unique name in this Mac user's preferences. **Apply** sends only the changed bands. Enable custom EQ separately to hear the curve. **Delete** removes a saved curve locally. A communication failure during Apply can leave a partial change, so check the readings afterward.
+3. Expand **Controls** in the menu bar. The five sliders cover −6 to +6 dB in 0.1 dB steps. **Save** stores the five confirmed levels under a unique name in this Mac user's preferences. **Apply** sends only the changed bands. Enable custom EQ separately to hear the curve. **Delete** removes a saved curve locally. A communication failure during Apply can leave a partial change, so check the readings afterward.
 
-Offline verification uses `bazel test //tools/codectest:headset_bathys //tools/codectest:aptx_adaptive_stream //App:plugin_draft_test`.
+Offline verification uses `bazel test //tools/codectest:headset_bathys //tools/codectest:headset_controls //tools/codectest:aptx_adaptive_stream //App:plugin_draft_test`.

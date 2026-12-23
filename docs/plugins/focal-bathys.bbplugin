@@ -13,7 +13,7 @@
   ],
   "minAppVersion": "1.2.0",
   "id": "app.bluebloom.focal-bathys",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": {
     "en": "Focal Bathys: ANC, Logo LED & 5-Band EQ",
     "zh-Hans": "Focal Bathys：降噪、Logo 灯光与 5 段均衡器",
@@ -317,7 +317,7 @@
       },
       "min": -6,
       "max": 6,
-      "step": 0.5,
+      "step": 0.1,
       "unit": "dB",
       "encode": { "type": "i16be", "scale": 60, "offset": 0 },
       "set": {
@@ -357,7 +357,7 @@
       },
       "min": -6,
       "max": 6,
-      "step": 0.5,
+      "step": 0.1,
       "unit": "dB",
       "encode": { "type": "i16be", "scale": 60, "offset": 0 },
       "set": {
@@ -397,7 +397,7 @@
       },
       "min": -6,
       "max": 6,
-      "step": 0.5,
+      "step": 0.1,
       "unit": "dB",
       "encode": { "type": "i16be", "scale": 60, "offset": 0 },
       "set": {
@@ -437,7 +437,7 @@
       },
       "min": -6,
       "max": 6,
-      "step": 0.5,
+      "step": 0.1,
       "unit": "dB",
       "encode": { "type": "i16be", "scale": 60, "offset": 0 },
       "set": {
@@ -477,7 +477,7 @@
       },
       "min": -6,
       "max": 6,
-      "step": 0.5,
+      "step": 0.1,
       "unit": "dB",
       "encode": { "type": "i16be", "scale": 60, "offset": 0 },
       "set": {

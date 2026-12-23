@@ -632,6 +632,35 @@ final class PluginDraftTests: XCTestCase {
 }
 
 final class BathysEQTests: XCTestCase {
+    func testDynamiquePresetRoundTrip() throws {
+        let url = URL(fileURLWithPath: "docs/plugins/focal-bathys.bbplugin")
+        let inspection = HeadsetPluginDryRun.inspect(try Data(contentsOf: url), languages: ["fr"], appVersion: "1.2.0")
+        let plugin = try XCTUnwrap(inspection.plugin)
+        let eq = try XCTUnwrap(BathysEQ(controls: plugin.controls))
+        // Signed gains from the MG Dynamique curve in units of 1/60 dB.
+        let gains = ["00 78", "FF D0", "00 78", "00 60", "00 78"]
+        var states: [String: HeadsetControlState] = [:]
+        for (i, gain) in gains.enumerated() {
+            let band = try XCTUnwrap(plugin.control(withIdentifier: "eq-band-\(i + 1)"))
+            let reply = "FF 01 00 05 00 0A 82 9A 00 01 \(i + 1)2 \(gain)"
+            let value = try XCTUnwrap(HeadsetPluginDryRun.testReply(reply, for: band, mode: .query).decodedValue)
+            states[band.key] = HeadsetControlState.unknown().withKnown(.confirmed, value: value, basis: .query, at: 0)
+        }
+
+        let current = try XCTUnwrap(eq.current(states))
+        let archive = try JSONEncoder().encode(["Dynamique": current])
+        let saved = try XCTUnwrap(JSONDecoder().decode([String: [Double]].self, from: archive)["Dynamique"])
+        XCTAssertEqual(saved, [2, -0.8, 2, 1.6, 2])
+        XCTAssertTrue(eq.changes(from: current, to: saved).isEmpty)
+
+        let changes = eq.changes(from: [2, -1, 2, 1.5, 2], to: saved)
+        XCTAssertEqual(changes.map { $0.0.identifier }, ["eq-band-2", "eq-band-4"])
+        for ((band, value), expected) in zip(changes, ["02 1A 01 22 FF D0 01", "02 1A 01 42 00 60 01"]) {
+            let payload = try XCTUnwrap(band.writeCommand(forValue: value, error: nil)?.firstPayload)
+            XCTAssertEqual(Data(payload.dropFirst(6).dropLast()), HeadsetCommand.data(fromHex: expected))
+        }
+    }
+
     private func sliders() -> [HeadsetControl] {
         (1...5).map { index in
             let band = HeadsetControl()

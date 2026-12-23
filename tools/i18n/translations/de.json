@@ -729,6 +729,6 @@
   "EQ presets": "EQ-Voreinstellungen",
   "Preset name": "Name der Voreinstellung",
   "Select a preset": "Voreinstellung wählen",
-  "Tested on the original Bathys. Bathys MG compatibility is unverified. Enable the plugin separately after installation.": "Mit dem ursprünglichen Bathys getestet. Die Kompatibilität mit dem Bathys MG ist ungeprüft. Aktivieren Sie das Plugin nach der Installation separat.",
+  "ANC mode, ANC intensity and logo brightness were tested on the Bathys MG. EQ changes are unverified. Enable the plugin separately after installation.": "ANC-Modus, ANC-Stärke und Logohelligkeit wurden am Bathys MG getestet. Änderungen am Equalizer sind ungeprüft. Aktivieren Sie das Plugin nach der Installation separat.",
   "Waiting for all five EQ bands.": "Warten auf alle fünf EQ-Bänder."
 }
