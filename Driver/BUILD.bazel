@@ -13,7 +13,8 @@ cc_library(
     name = "driver_with_test_clock",
     testonly = True,
     srcs = ["BlueBloomDevice.c"],
-    local_defines = ["mach_absolute_time=TestClock"],
+    local_defines = ["mach_absolute_time=TestClock", "BB_MOCK_DELAY_CLIENTS=1"],
+    linkopts = ["-framework", "Security"],
     visibility = ["//tools/codectest:__pkg__"],
     deps = [":protocol"],
 )
@@ -25,6 +26,7 @@ cc_library(
     linkopts = [
         "-framework", "CoreAudio",
         "-framework", "CoreFoundation",
+        "-framework", "Security",
     ],
     # The factory function BlueBloom_Create is referenced only from Info.plist, so it must be kept
     alwayslink = True,

@@ -86,6 +86,7 @@ static OSStatus Changed(AudioServerPlugInHostRef host, AudioObjectID id, UInt32 
 }
 
 static void Contract(void) {
+    CHECK(Write(48, &beat, 1) == kAudioHardwareIllegalOperationError);
     AudioObjectPropertyAddress devices = { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 0 };
     CHECK(Write(42, &beat, 1) == noErr);
     CHECK(Read(plugin, &devices, sizeof(device), &device) == sizeof(device));
@@ -109,8 +110,10 @@ static void Contract(void) {
     CHECK(found);
     Expect(11025, 250);
     CHECK(Write(43, &delay, 87) != noErr);
-    CHECK(Write(0, &beat, 1) == noErr && Write(0, &delay, 87) != noErr);
-    CHECK(Write(0, &beat, 0) == noErr);
+    // The authenticated device must refuse anonymous clients, including a goodbye.
+    CHECK(Write(0, &beat, 1) == kAudioHardwareIllegalOperationError);
+    CHECK(Write(0, &delay, 87) != noErr);
+    CHECK(Write(0, &beat, 0) == kAudioHardwareIllegalOperationError);
     double invalid[] = { -1, 1, 87.5, 9999, 4294967383., NAN, INFINITY };
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) CHECK(Write(42, &delay, invalid[i]) != noErr);
     CFStringRef bad = CFSTR("87");
