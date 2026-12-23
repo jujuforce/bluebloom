@@ -48,6 +48,7 @@ OSStatus AudioObjectSetPropertyData(AudioObjectID object, const AudioObjectPrope
 @end
 
 @implementation Device
+- (NSString *)addressString { return @"aa-bb-cc-dd-ee-01"; }
 - (id)getServiceRecordForUUID:(id)uuid { return self; }
 - (id)getAttributeDataElement:(BluetoothSDPServiceAttributeID)attribute {
     return self.attributes[@(attribute)];
@@ -93,7 +94,7 @@ static Device *Identity(unsigned source, unsigned vendor, unsigned product) {
 @end
 
 @interface A2DPSource (Playback)
-- (void)sendConfiguration:(CodecConfiguration *)configuration endpoint:(id)endpoint;
+- (void)sendConfiguration:(CodecConfiguration *)configuration codec:(A2DPCodec *)codec endpoint:(id)endpoint;
 - (void)beginStreaming;
 - (void)handleCommand:(uint8_t)signal label:(uint8_t)label payload:(const uint8_t *)payload length:(size_t)length;
 - (BOOL)swapEncoderFor:(CodecConfiguration *)configuration reason:(NSString *)reason;
@@ -132,7 +133,7 @@ static Session *Configure(Device *device, CodecConfiguration *configuration, BOO
     endpoint.seid = 7;
     endpoint.codec = [A2DPCodec codecWithID:configuration.codec];
     endpoint.delayReporting = reporting;
-    [session sendConfiguration:configuration endpoint:endpoint];
+    [session sendConfiguration:configuration codec:endpoint.codec endpoint:endpoint];
     [session setValue:[Streamer new] forKey:@"streamer"];
     return session;
 }
@@ -287,7 +288,7 @@ static void FailedRequests(Device *device, CodecConfiguration *unsupported) {
     for (int refuseRelease = 0; refuseRelease <= 1; refuseRelease++) {
         session = DeniedSwitch(device);
         denyNext = refuseRelease;
-        [session sendConfiguration:unsupported endpoint:endpoint];
+        [session sendConfiguration:unsupported codec:endpoint.codec endpoint:endpoint];
         CHECK(!denyNext && ([writes isEqual:@[@87, @220, @0]]));
         [session beginStreaming];
         CHECK(writes.count == 3);

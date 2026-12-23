@@ -1,16 +1,25 @@
-// Settings window: General, Codecs, Audio, Devices, Advanced, About.
+// Settings window: General, Codecs, Audio, Devices, Plugins, Advanced, About.
 import BlueBloomEngine
 import SwiftUI
 
+// The panes of the Settings window; the selected one is kept in AppModel so the menu can open Plugins
+enum SettingsTab: String, Hashable {
+    case general, codecs, audio, devices, plugins, advanced, about
+}
+
 struct SettingsView: View {
+    @Environment(AppModel.self) private var model
+
     var body: some View {
-        TabView {
-            GeneralPane().tabItem { Label("General", systemImage: "gearshape") }
-            CodecsPane().tabItem { Label("Codecs", systemImage: "waveform") }
-            AudioPane().tabItem { Label("Audio", systemImage: "hifispeaker") }
-            DevicesPane().tabItem { Label("Devices", systemImage: "headphones") }
-            AdvancedPane().tabItem { Label("Advanced", systemImage: "wrench.and.screwdriver") }
-            AboutPane().tabItem { Label("About", systemImage: "info.circle") }
+        @Bindable var model = model
+        TabView(selection: $model.settingsTab) {
+            GeneralPane().tabItem { Label("General", systemImage: "gearshape") }.tag(SettingsTab.general)
+            CodecsPane().tabItem { Label("Codecs", systemImage: "waveform") }.tag(SettingsTab.codecs)
+            AudioPane().tabItem { Label("Audio", systemImage: "hifispeaker") }.tag(SettingsTab.audio)
+            DevicesPane().tabItem { Label("Devices", systemImage: "headphones") }.tag(SettingsTab.devices)
+            PluginsSettingsPane().tabItem { Label("Plugins", systemImage: "puzzlepiece.extension") }.tag(SettingsTab.plugins)
+            AdvancedPane().tabItem { Label("Advanced", systemImage: "wrench.and.screwdriver") }.tag(SettingsTab.advanced)
+            AboutPane().tabItem { Label("About", systemImage: "info.circle") }.tag(SettingsTab.about)
         }
         .frame(width: 560)
         .background(NoInitialFocus())
@@ -132,7 +141,9 @@ struct CodecsPane: View {
                         model.codecSettingsChanged()
                     }
                 }
-                .frame(height: CGFloat(settings.codecPriority.count) * 52)
+                // A List does not size itself to its rows: one-line rows are about 36 pt, and 40 each leaves room for a description
+                // wrapping onto a second line (SBC does in most languages)
+                .frame(height: CGFloat(settings.codecPriority.count) * 40)
                 .scrollDisabled(true)
             } header: {
                 Text("Priority")
@@ -151,8 +162,11 @@ struct CodecsPane: View {
                         }
                     } label: {
                         Text("\(codec.displayName) quality")
-                        if presets.contains(where: \.isAdaptive) {
-                            if settings.preset(for: codec)?.isHighestFixed(in: presets) == true {
+                        if let adaptive = presets.first(where: \.isAdaptive) {
+                            // Only when Adaptive can reach this rate: a highest fixed tier above the adaptive ceiling (LHDC V5
+                            // 1000 kbps) is not one it uses
+                            if let current = settings.preset(for: codec), current.isHighestFixed(in: presets),
+                               adaptive.kbps >= current.kbps, adaptive.kbps44 >= current.kbps44 {
                                 Text("A fixed rate has no room to step down: on a busy Bluetooth link, for example while Wi-Fi is active, the sound can drop out. Adaptive uses this rate whenever the link allows.")
                             } else {
                                 Text("Adaptive lowers the bitrate when the link gets congested, then climbs back.")
@@ -162,8 +176,13 @@ struct CodecsPane: View {
                 } header: {
                     Text(verbatim: codec.displayName)
                 } footer: {
-                    Text(verbatim: Self.presetFooter(presets))
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(verbatim: Self.presetFooter(presets))
+                        if codec.isExperimental {
+                            Text("Experimental: matches Android's reference encoder and plays on the headphones tried so far, but firmware differs between models. If it doesn't work, turn it off under Priority.")
+                        }
+                    }
+                    .foregroundStyle(.secondary)
                 }
             }
             Section {
@@ -215,10 +234,7 @@ struct CodecPriorityRow: View {
             Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary)
             CodecBadge(codec: codec, dimmed: !enabled)
                 .frame(width: 100, alignment: .leading)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: info.detail).font(.callout)
-                Text(verbatim: info.vendor).font(.caption).foregroundStyle(.secondary)
-            }
+            Text(verbatim: info.detail).font(.callout)
             Spacer()
             Toggle(isOn: $enabled) { Text(verbatim: info.name) }
                 .labelsHidden()
@@ -305,6 +321,14 @@ struct AudioPane: View {
                     Text("Pause Bluetooth when silent")
                     Text("Pausing saves headphone battery. A longer wait keeps the start of sound from being cut off after a quiet moment, such as in a call.")
                 }
+                Toggle(isOn: Binding(get: { settings.buttonsAsMediaKeys }, set: { model.setButtonsAsMediaKeys($0) })) {
+                    Text("Headphone buttons as media keys")
+                    Text("For players that ignore the headphone buttons. Needs the Accessibility permission; a press wakes a sleeping display.")
+                }
+                Toggle(isOn: Binding(get: { settings.handOverForCalls }, set: { model.setHandOverForCalls($0) })) {
+                    Text("Use the headphones for calls")
+                    Text("While an app uses a microphone, Blue Bloom hands the headphones to macOS so the call gets their microphone, and takes them back 5 s after the call.")
+                }
             } header: {
                 Text("Playback")
             }
@@ -332,7 +356,7 @@ struct DevicesPane: View {
             Section {
                 Button("Open Bluetooth Settings…") { model.openBluetoothSettings() }
             } footer: {
-                Text("Automatic: Blue Bloom takes over when the headphones support a better codec than macOS (LDAC or aptX). Otherwise macOS keeps them.")
+                Text("Automatic: Blue Bloom takes over when the headphones support a better codec than macOS (LDAC, LHDC or aptX). Otherwise macOS keeps them.")
                     .foregroundStyle(.secondary)
             }
         }
@@ -347,7 +371,7 @@ struct DeviceSettingsSection: View {
 
     var body: some View {
         let record = model.devices.record(device.address)
-        let supported = model.settings.codecPriority.filter(Set(record.codecs.compactMap(\.codec)).contains)
+        let supported = model.availableCodecs(for: record)
         Section {
             Picker(selection: Binding(get: { record.mode }, set: { model.setMode($0, for: device.address) })) {
                 Text("Automatic").tag(DeviceMode.automatic)
@@ -356,7 +380,7 @@ struct DeviceSettingsSection: View {
             } label: {
                 Text("Connection")
             }
-            Picker(selection: Binding(get: { record.preferredCodec }, set: { model.setPreferredCodec($0, for: device.address) })) {
+            Picker(selection: Binding(get: { record.availablePreferredCodec }, set: { model.setPreferredCodec($0, for: device.address) })) {
                 Text("Automatic (best available)").tag(CodecID?.none)
                 ForEach(supported, id: \.self) { codec in
                     Text(verbatim: CodecInfo.of(codec).name).tag(CodecID?.some(codec))
@@ -365,14 +389,16 @@ struct DeviceSettingsSection: View {
                 Text("Preferred codec")
             }
             .disabled(supported.isEmpty)
-            // Records are re-identified against the current registry when read (RemoteCodec): implemented codecs show a badge, the rest show the codec ID (e.g. D7/AD)
-            let unsupported = record.codecs.filter { $0.codec == nil }.map(\.name)
+            // Records are re-identified against the current registry when read (RemoteCodec): codecs we can stream to these headphones
+            // show a badge; the rest (not implemented, shown by codec ID such as D7/AD, or declared without a sample rate we can
+            // stream) show their name
+            let unsupported = record.codecs.filter { remote in remote.codec.map { supported.contains($0) } != true }.map(\.name)
             LabeledContent {
                 if record.codecs.isEmpty {
                     Text("Detected on first connection").foregroundStyle(.secondary)
                 } else {
                     HStack(spacing: 4) {
-                        ForEach(record.codecs.compactMap(\.codec), id: \.self) { codec in
+                        ForEach(supported, id: \.self) { codec in
                             CodecBadge(codec: codec, compact: true)
                         }
                         ForEach(unsupported, id: \.self) { name in
@@ -388,6 +414,27 @@ struct DeviceSettingsSection: View {
             }
             if !record.codecs.isEmpty {
                 Button("Forget Detected Codecs") { model.devices.forgetCodecs(for: device.address) }
+            }
+            // Plugins (and any legacy custom commands) are managed together in the Plugins pane
+            let plugins = record.plugins.compactMap { model.plugins.plugin($0)?.name }
+            LabeledContent {
+                HStack {
+                    if !plugins.isEmpty {
+                        Text(verbatim: plugins.joined(separator: ", "))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if !record.commands.isEmpty {
+                        let count = String(record.commands.count)
+                        Text("\(count) custom commands").foregroundStyle(.secondary)
+                    } else {
+                        Text("None").foregroundStyle(.secondary)
+                    }
+                    Button("Plugins…") { model.showPluginSettings() }
+                        .fixedSize()
+                }
+            } label: {
+                Text("Plugins")
             }
         } header: {
             HStack {
@@ -468,6 +515,14 @@ struct AdvancedPane: View {
                 Text("Wi-Fi Interference")
             }
             Section {
+                Toggle(isOn: Binding(get: { model.settings.inheritACLPriority }, set: { model.setInheritACLPriority($0) })) {
+                    Text("Inherit the link priority from macOS")
+                    Text("Plays a moment of silence through macOS before taking over the headphones, so their link may keep its high priority. Changing this reconnects the headphones.")
+                }
+            } header: {
+                Text("Bluetooth Link")
+            }
+            Section {
                 HStack {
                     Text("Diagnostic log")
                     Spacer()
@@ -496,7 +551,7 @@ struct AdvancedPane: View {
             }
         }
         .formStyle(.grouped)
-        .frame(height: 540)
+        .frame(height: 600)
         .confirmationDialog(Text("Uninstall Blue Bloom?"), isPresented: $confirmUninstall) {
             Button("Uninstall", role: .destructive) { model.uninstall() }
         } message: {

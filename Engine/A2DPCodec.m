@@ -10,6 +10,7 @@ CodecID const CodecIDAAC = @"aac";
 CodecID const CodecIDAptX = @"aptx";
 CodecID const CodecIDAptXHD = @"aptx-hd";
 CodecID const CodecIDLDAC = @"ldac";
+CodecID const CodecIDLHDCV5 = @"lhdc-v5";
 
 uint32_t A2DPReadLE32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -47,6 +48,20 @@ BOOL A2DPWiFiOn24GHz(void) {
 // and every 5 s while streaming, which refreshes the cache; until then it reads as not on 2.4 GHz
 BOOL A2DPWiFiOn24GHzCached(void) {
     return atomic_load_explicit(&gWiFiOn24GHzCache, memory_order_relaxed) == 1;
+}
+
+int A2DPWiFiCoexistenceRank(void) {
+    CWInterface *iface = [CWWiFiClient sharedWiFiClient].interface;
+    if (!iface) return -1;
+    if (!iface.powerOn || iface.activePHYMode == kCWPHYModeNone) return 2;
+    CWChannel *channel = iface.wlanChannel;
+    if (!channel) return -1;
+    switch (channel.channelBand) {
+        case kCWChannelBand2GHz: return 0;
+        case kCWChannelBand5GHz:
+        case kCWChannelBand6GHz: return 1;
+        default: return -1;
+    }
 }
 
 NSString *A2DPWiFiSummary(void) {
@@ -211,7 +226,15 @@ double A2DPBestSampleRate(NSArray<NSNumber *> *rates, double desired, BOOL stric
     // With a codec information element, re-recognize it against the current registry: codec plugins linked in later are recognized
     // and selectable right away; codecs not built into this build show as the codec ID
     NSData *element = [coder decodeObjectOfClass:NSData.class forKey:@"element"];
-    if (element.length >= 2) return [A2DPCodec remoteCodecForElement:element];
+    if (element.length >= 2) {
+        // An element several codecs recognize: come back as the codec that was saved when it still recognizes the element
+        NSArray<RemoteCodec *> *matches = [A2DPCodec remoteCodecsForElement:element];
+        NSString *saved = [coder decodeObjectOfClass:NSString.class forKey:@"codec"];
+        for (RemoteCodec *match in matches) {
+            if (saved && [match.codec isEqualToString:saved]) return match;
+        }
+        return matches.firstObject;
+    }
     return [self initWithCodec:[coder decodeObjectOfClass:NSString.class forKey:@"codec"]
                           name:[coder decodeObjectOfClass:NSString.class forKey:@"name"] ?: @"?"
                    sampleRates:[coder decodeArrayOfObjectsOfClass:NSNumber.class forKey:@"rates"] ?: @[]
@@ -278,10 +301,23 @@ static NSMutableArray<Class> *gCodecClasses;
     return [NSString stringWithFormat:@"%02X", info[1]];
 }
 
++ (NSArray<RemoteCodec *> *)remoteCodecsForElement:(NSData *)element {
+    NSMutableArray<RemoteCodec *> *codecs = [NSMutableArray array];
+    if (element.length >= 2) {
+        for (A2DPCodec *codec in [self allCodecs]) {
+            if (![codec matchesElement:element]) continue;
+            [codecs addObject:[[RemoteCodec alloc] initWithCodec:codec.identifier name:codec.displayName
+                                                     sampleRates:[codec sampleRatesInCapability:element] element:element]];
+        }
+    }
+    if (codecs.count == 0) {
+        [codecs addObject:[[RemoteCodec alloc] initWithCodec:nil name:[self nameForElement:element] sampleRates:@[] element:element]];
+    }
+    return codecs;
+}
+
 + (RemoteCodec *)remoteCodecForElement:(NSData *)element {
-    A2DPCodec *codec = [self codecForElement:element];
-    return [[RemoteCodec alloc] initWithCodec:codec.identifier name:[self nameForElement:element]
-                                  sampleRates:codec ? [codec sampleRatesInCapability:element] : @[] element:element];
+    return [self remoteCodecsForElement:element].firstObject;
 }
 
 + (NSString *)describeElement:(NSData *)element {
@@ -311,15 +347,15 @@ static NSMutableArray<Class> *gCodecClasses;
     return @"";
 }
 
-- (NSString *)vendorName {
-    return @"";
-}
-
 - (NSInteger)rank {
     return 1000;
 }
 
 - (BOOL)isPremium {
+    return NO;
+}
+
+- (BOOL)isExperimental {
     return NO;
 }
 

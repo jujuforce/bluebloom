@@ -90,6 +90,10 @@ static const size_t kAACInfoOffset = 2;  // Start of the 6-byte codec informatio
     [_adapter braceFor:seconds];
 }
 
+- (void)restartAdaptiveBitrate {
+    [_adapter restartProbing];
+}
+
 // Bitrate and adaptive switch changes are applied in place (AudioToolbox supports changing bitrate mid-encode) without rebuilding the encoder: a rebuild re-primes and breaks the sequence. A VBR/CBR change needs a new encoder
 - (BOOL)applyConfiguration:(CodecConfiguration *)configuration {
     NSDictionary *p = configuration.parameters;
@@ -168,7 +172,6 @@ static const size_t kAACInfoOffset = 2;  // Start of the 6-byte codec informatio
 
 - (CodecID)identifier { return CodecIDAAC; }
 - (NSString *)displayName { return @"AAC"; }
-- (NSString *)vendorName { return @"MPEG"; }
 - (NSInteger)rank { return 50; }
 - (NSArray<NSNumber *> *)badgeColors { return @[@0x338CFA, @0x40C7ED]; }
 - (NSString *)credit { return @"Apple AudioToolbox"; }

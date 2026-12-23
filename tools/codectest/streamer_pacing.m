@@ -6,7 +6,7 @@
 // going out at about 1.15x real time (never in a burst) once a stalled link comes back, LDAC settling at a tier that fits a
 // link throttled to about 600 kbps (AirDrop) without congesting it again, the chunk size estimate of SystemAudioSource
 // (also for chunks upsampled by its converter), its overflow trim, and file playback being unchanged. Adaptive bitrate on
-// the wall clock: LDAC, SBC and AAC step down while the link is stopped dead and nothing is encoded, and encoding no longer
+// the wall clock: LDAC, SBC, AAC and LHDC V5 step down while the link is stopped dead and nothing is encoded, and encoding no longer
 // advances it once ticked; the LDAC ABR deadband (depth 1-2 does not hold back a climb to 990, 3 still steps down at
 // once). The dedicated media thread: its name and time-constraint policy (and no other thread's), and a lifecycle stress
 // run (start/pause/replaceEncoderWith:/braceFor: from several threads, streams failing or finishing and released without
@@ -25,10 +25,13 @@
 // at 44.1 kHz streaming 251-byte packets under the same holes; SBC switching between 1021 and 363 bytes while streaming (in
 // place, then by a replacement encoder) with the RTP sequence and timestamp continuous and the adaptive bitrate lockout kept;
 // a slow-recovery backoff cut to the normal maximum; and the write block buckets of MediaStreamer blockStats. The experiment
-// switches: short-packets turning that cap on and off (A2DPEffectiveMTU), inherit-acl-priority off by default, both stored,
-// announced and reset; and the silent warmup of the latter on a fake Core Audio: never on the headphones' call device, the
-// silence still playing when the takeover goes on, every failure reported once, and the IO proc removed exactly once. Slow recovery is
-// off for everything but the coexistence scenarios whatever the host's Wi-Fi band or experiment defaults (SetSlowRecovery).
+// switches: short-packets toggles the 2-DH3 cap (A2DPEffectiveMTU), both short-packets and slow-abr are stored, announced and
+// reset with the retired ACL priority key. A2DPSource and StreamController inheritACLPriority on by default, a change relinking
+// only while running, and its silent warmup on a fake Core Audio: never on the headphones' call device, the silence still
+// playing when the takeover goes on, every failure reported once, and the IO proc removed exactly once. Slow recovery is off
+// for everything but the coexistence scenarios whatever the host's Wi-Fi band or experiment defaults (SetSlowRecovery).
+// The queue depth warm-up after a start (GitHub issue #19), in simulated time with adaptive SBC: held while the start backlog
+// drains, ended by the first depth of 0 after 1 s or at the 3 s limit, armed again on every start.
 // bazel run //tools/codectest:streamer_pacing (or bazel test); exit code is 0 when everything passes.
 // STREAMER_TEST_VERBOSE=1 also prints the engine log; STREAMER_TEST_ONLY=<substring> runs only matching scenarios.
 //
@@ -1523,7 +1526,7 @@ static int TestWallClockAbr(void) {
     int failures = 0;
     printf("wall-clock-abr\n");
     const struct { CodecID codec; NSUInteger depth; double seconds; } cases[] = {
-        { CodecIDLDAC, 3, 0.1 }, { CodecIDSBC, 6, 0.6 }, { CodecIDAAC, 6, 0.6 },
+        { CodecIDLDAC, 3, 0.1 }, { CodecIDSBC, 6, 0.6 }, { CodecIDAAC, 6, 0.6 }, { CodecIDLHDCV5, 6, 0.6 },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         NSString *error = nil;
@@ -2426,6 +2429,9 @@ static int TestSbcMTUSwitch(void) {
 
 #pragma mark - Experiment switches and the ACL priority warmup (GitHub issue #18)
 
+// The retired ACL priority experiment key is still cleared by resetAll.
+static NSString *const kRetiredInheritACLPriorityKey = @"BBExpInheritACLPriority";
+
 // A configuration from a codec's own full capabilities, as used for the stream
 static CodecConfiguration *FullConfiguration(CodecID identifier, double rate) {
     A2DPCodec *codec = [A2DPCodec codecWithID:identifier];
@@ -2437,11 +2443,9 @@ static int TestExperimentSwitches(void) {
     printf("experiment-switches\n");
     BBExperiments *experiments = [BBExperiments shared];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    [defaults removeObjectForKey:BBExperimentShortPacketsKey];
-    [defaults removeObjectForKey:BBExperimentInheritACLPriorityKey];
     [BBExperiments resetAll];
-    EXPECT(!experiments.inheritACLPriority && experiments.shortPackets && experiments.activeCount == 0,
-           @"defaults: inherit-acl-priority off, short-packets on, nothing listed as changed (%@)", experiments.summary);
+    EXPECT(experiments.shortPackets && experiments.activeCount == 0,
+           @"defaults: short-packets on, nothing listed as changed (%@)", experiments.summary);
 
     NSMutableArray<NSString *> *changes = [NSMutableArray array];
     id observer = [NSNotificationCenter.defaultCenter addObserverForName:BBExperimentsDidChangeNotification object:nil queue:nil
@@ -2470,21 +2474,26 @@ static int TestExperimentSwitches(void) {
            @"short-packets announced once per change, not when set to what it was (%lu)", (unsigned long)changes.count);
 
     [changes removeAllObjects];
-    experiments.inheritACLPriority = YES;
-    EXPECT(experiments.inheritACLPriority && [defaults boolForKey:BBExperimentInheritACLPriorityKey], @"inherit-acl-priority turned on and stored");
+    [defaults setBool:YES forKey:kRetiredInheritACLPriorityKey];
+    [defaults synchronize];
+    EXPECT(changes.count == 0 && experiments.activeCount == 0 && [experiments.summary isEqualToString:@"none"],
+           @"retired ACL priority switch is neither announced nor listed as changed (%@)", experiments.summary);
+    experiments.slowABR = YES;
+    EXPECT(experiments.slowABR && [defaults boolForKey:BBExperimentSlowABRKey] && [experiments.summary isEqualToString:@"slow-abr"],
+           @"slow-abr turned on, stored and listed alone (%@)", experiments.summary);
     experiments.shortPackets = NO;
     EXPECT([defaults objectForKey:BBExperimentShortPacketsKey] && ![defaults boolForKey:BBExperimentShortPacketsKey], @"short-packets turned off and stored");
-    EXPECT([experiments.summary isEqualToString:@"inherit-acl-priority, short-packets off"] && experiments.activeCount == 2, @"summary lists both (%@)", experiments.summary);
-    // As the app's toggles and `defaults` do it: written to the defaults, not through the setters
-    [defaults setBool:NO forKey:BBExperimentInheritACLPriorityKey];
-    EXPECT(SpinUntil(1, ^BOOL { return !experiments.inheritACLPriority; }), @"a change written to the defaults is picked up");
-    experiments.inheritACLPriority = YES;
+    EXPECT([experiments.summary isEqualToString:@"slow-abr, short-packets off"] && experiments.activeCount == 2, @"summary lists both (%@)", experiments.summary);
+    [defaults setBool:NO forKey:BBExperimentSlowABRKey];
+    EXPECT(SpinUntil(1, ^BOOL { return !experiments.slowABR; }), @"a change written to the defaults is picked up");
+    experiments.slowABR = YES;
     [changes removeAllObjects];
     [BBExperiments resetAll];
-    EXPECT(!experiments.inheritACLPriority && experiments.shortPackets && ![defaults objectForKey:BBExperimentInheritACLPriorityKey] &&
-           ![defaults objectForKey:BBExperimentShortPacketsKey], @"resetAll puts both back to their defaults");
-    EXPECT(changes.count == 2 && [changes containsObject:BBExperimentInheritACLPriorityKey] && [changes containsObject:BBExperimentShortPacketsKey],
-           @"resetAll announces both (%lu)", (unsigned long)changes.count);
+    EXPECT(!experiments.slowABR && experiments.shortPackets && ![defaults objectForKey:BBExperimentSlowABRKey] &&
+           ![defaults objectForKey:BBExperimentShortPacketsKey] && ![defaults objectForKey:kRetiredInheritACLPriorityKey],
+           @"resetAll restores both defaults and clears the retired ACL priority switch");
+    EXPECT(changes.count == 2 && [changes containsObject:BBExperimentSlowABRKey] && [changes containsObject:BBExperimentShortPacketsKey],
+           @"resetAll announces both active switches (%lu)", (unsigned long)changes.count);
     [NSNotificationCenter.defaultCenter removeObserver:observer];
     return failures;
 }
@@ -2838,6 +2847,9 @@ enum {
     TestSourceStateRacing = 3,
 };
 
+// inheritACLPriority of the next fake source (A2DPSource's own default is YES)
+static BOOL gFakeInheritACLPriority = YES;
+
 static A2DPSource *MakeFakeA2DPSource(FakeClassicSession **outSession, FakeAudioGuard **outGuard, NSUUID **outUUID,
                                       NSMutableArray<NSNumber *> *statuses) {
     FakeBTDevice *device = [FakeBTDevice new];
@@ -2845,6 +2857,7 @@ static A2DPSource *MakeFakeA2DPSource(FakeClassicSession **outSession, FakeAudio
     FakeAudioGuard *guard = [FakeAudioGuard new];
     NSUUID *uuid = [NSUUID UUID];
     A2DPSource *source = [[A2DPSource alloc] initWithDevice:(IOBluetoothDevice *)device mode:SourceModePlay rate:48000 file:nil seconds:0 systemAudio:NO];
+    source.inheritACLPriority = gFakeInheritACLPriority;
     NSMutableArray *raceSessions = GetObjectIvar(source, "_raceSessions");
     [raceSessions addObject:session];
     SetObjectIvar(source, "_audioGuard", guard);
@@ -2867,16 +2880,23 @@ static void QuietStopSource(A2DPSource *source) {
 
 static void NoOpA2DPSourceStart(id self, SEL _cmd) {}
 
+// Stands in for -[A2DPSource relinkWithReason:] to count the relinks StreamController asks for
+static NSUInteger gRelinkCalls;
+static NSString *gLastRelinkReason;
+static BOOL CountingRelink(id self, SEL _cmd, NSString *reason) {
+    gRelinkCalls++;
+    gLastRelinkReason = reason;
+    return YES;
+}
+
 static int TestPassiveWarmupStateMachine(void) {
     int failures = 0;
     printf("passive-warmup-state-machine\n");
-    BBExperiments *experiments = [BBExperiments shared];
-    BOOL originalInherit = experiments.inheritACLPriority;
     @try {
 
     // 1. Passive + inheritACLPriority ON + skipPassiveWarmup NO: 0 -> 2 sends no 40ms openChannel, enters system-first wait, resets timers
     {
-        experiments.inheritACLPriority = YES;
+        gFakeInheritACLPriority = YES;
         FakeClassicSession *session = nil;
         FakeAudioGuard *guard = nil;
         NSUUID *uuid = nil;
@@ -2951,7 +2971,7 @@ static int TestPassiveWarmupStateMachine(void) {
         NSUUID *uuid = nil;
         NSMutableArray<NSNumber *> *statuses = [NSMutableArray array];
 
-        experiments.inheritACLPriority = NO;
+        gFakeInheritACLPriority = NO;
         A2DPSource *offSource = MakeFakeA2DPSource(&session, &guard, &uuid, statuses);
         offSource.waitForLink = YES;
         session.linkState = 0;
@@ -2963,7 +2983,7 @@ static int TestPassiveWarmupStateMachine(void) {
                (long)offState, (unsigned long)session.openChannelCalls, session.lastOpenPSM);
         QuietStopSource(offSource);
 
-        experiments.inheritACLPriority = YES;
+        gFakeInheritACLPriority = YES;
         A2DPSource *skipSource = MakeFakeA2DPSource(&session, &guard, &uuid, statuses);
         skipSource.waitForLink = YES;
         skipSource.skipPassiveWarmup = YES;
@@ -2980,7 +3000,7 @@ static int TestPassiveWarmupStateMachine(void) {
     // 3. Passive system-first 8 s timeout: no audio device -> no Force=1, fallback to direct race (ACLWarmupSkipped);
     //    HFP-only device -> takeOverInPlace (ACLWarmupSkipped)
     {
-        experiments.inheritACLPriority = YES;
+        gFakeInheritACLPriority = YES;
         FakeClassicSession *session = nil;
         FakeAudioGuard *guard = nil;
         NSUUID *uuid = nil;
@@ -3030,7 +3050,7 @@ static int TestPassiveWarmupStateMachine(void) {
 
     // 4. Passive system-first link drops back to 0 while waiting: cleanly returns to Standby without paging or stopping
     {
-        experiments.inheritACLPriority = YES;
+        gFakeInheritACLPriority = YES;
         FakeClassicSession *session = nil;
         FakeAudioGuard *guard = nil;
         NSUUID *uuid = nil;
@@ -3062,7 +3082,7 @@ static int TestPassiveWarmupStateMachine(void) {
     // 5. Passive in-place Force=1 drops ACL: no paging, marks passiveWarmupDroppedLink=YES + ACLWarmupFailed,
     //    and StreamController consumes skipPassiveWarmup once then clears it (also cleared on connectNow/relink/stop)
     {
-        experiments.inheritACLPriority = YES;
+        gFakeInheritACLPriority = YES;
         FakeClassicSession *session = nil;
         FakeAudioGuard *guard = nil;
         NSUUID *uuid = nil;
@@ -3147,7 +3167,7 @@ static int TestPassiveWarmupStateMachine(void) {
         NSUUID *uuid = nil;
         NSMutableArray<NSNumber *> *statuses = [NSMutableArray array];
 
-        experiments.inheritACLPriority = YES;
+        gFakeInheritACLPriority = YES;
         // #2a: linkState == 2, HFP-only (hasDevice YES, hasMusic NO) -> waits for system music output instead of skipping warmup
         A2DPSource *gap2a = MakeFakeA2DPSource(&session, &guard, &uuid, statuses);
         session.linkState = 2;
@@ -3220,7 +3240,7 @@ static int TestPassiveWarmupStateMachine(void) {
         }
 
         // Zero regression when inheritACLPriority is OFF
-        experiments.inheritACLPriority = NO;
+        gFakeInheritACLPriority = NO;
         A2DPSource *offHfp = MakeFakeA2DPSource(&session, &guard, &uuid, statuses);
         session.linkState = 2;
         guard.hasDevice = YES;
@@ -3245,7 +3265,7 @@ static int TestPassiveWarmupStateMachine(void) {
     // 7. M2: Passive in-place takeover failure via restartRound sets passiveWarmupDroppedLink=YES and degrades next round once;
     //    non-in-place passive restartRound and normal user Stop do not set it
     {
-        experiments.inheritACLPriority = YES;
+        gFakeInheritACLPriority = YES;
         FakeClassicSession *session = nil;
         FakeAudioGuard *guard = nil;
         NSUUID *uuid = nil;
@@ -3318,7 +3338,7 @@ static int TestPassiveWarmupStateMachine(void) {
 
     // 8. m1: passiveSystemFirstTick throttles to 0.5 s even when initial linkState query fails (< 0)
     {
-        experiments.inheritACLPriority = YES;
+        gFakeInheritACLPriority = YES;
         FakeClassicSession *session = nil;
         FakeAudioGuard *guard = nil;
         NSUUID *uuid = nil;
@@ -3342,7 +3362,7 @@ static int TestPassiveWarmupStateMachine(void) {
 
     // 9. m2 & m3: XPC error (-1) and non-2 transient states in takeOverWhenSystemGone and waitForSystemConnection
     {
-        experiments.inheritACLPriority = YES;
+        gFakeInheritACLPriority = YES;
         FakeClassicSession *session = nil;
         FakeAudioGuard *guard = nil;
         NSUUID *uuid = nil;
@@ -3421,7 +3441,7 @@ static int TestPassiveWarmupStateMachine(void) {
 
     // 10. m4: peerConnectedHandler 0.3 s grace period when bluetoothd linkState is still 0, and immediate Standby once confirmed
     {
-        experiments.inheritACLPriority = YES;
+        gFakeInheritACLPriority = YES;
         FakeClassicSession *session = nil;
         FakeAudioGuard *guard = nil;
         NSUUID *uuid = nil;
@@ -3474,7 +3494,7 @@ static int TestPassiveWarmupStateMachine(void) {
         NSUUID *uuid = nil;
         NSMutableArray<NSNumber *> *statuses = [NSMutableArray array];
 
-        experiments.inheritACLPriority = NO;
+        gFakeInheritACLPriority = NO;
         A2DPSource *toggled = MakeFakeA2DPSource(&session, &guard, &uuid, statuses);
         toggled.waitForLink = YES;
         session.linkState = 0;
@@ -3485,8 +3505,9 @@ static int TestPassiveWarmupStateMachine(void) {
                @"legacy passive standby queued an openChannel request before OFF->ON toggle (opens=%lu)",
                (unsigned long)session.openChannelCalls);
 
-        // Dynamically toggle inheritACLPriority OFF -> ON on the same standby instance
-        experiments.inheritACLPriority = YES;
+        // Dynamically toggle inheritACLPriority OFF -> ON on the same standby instance (as StreamController hands it on)
+        gFakeInheritACLPriority = YES;
+        toggled.inheritACLPriority = YES;
         // 1) Stale refusal (454) must NOT trigger linkReady / Racing
         if (staleHandler) staleHandler(454, 0, 0, -1);
         NSInteger stateAfterStaleRefusal = *(NSInteger *)IvarAddress(toggled, "_state", "q");
@@ -3520,9 +3541,264 @@ static int TestPassiveWarmupStateMachine(void) {
         QuietStopSource(alreadyUp);
     }
 
-    } @finally {
-        experiments.inheritACLPriority = originalInherit;
+    // 12. StreamController.inheritACLPriority: YES by default and handed to every session; set before start (as AppModel injects
+    //     the setting) or to the value it already has, it relinks nothing; a change while running hands it to the current
+    //     session, clears _skipPassiveWarmupNext and relinks once; after stop it relinks nothing
+    {
+        Method startMethod = class_getInstanceMethod(A2DPSource.class, @selector(start));
+        IMP originalStart = method_setImplementation(startMethod, (IMP)NoOpA2DPSourceStart);
+        Method relinkMethod = class_getInstanceMethod(A2DPSource.class, @selector(relinkWithReason:));
+        IMP originalRelink = method_setImplementation(relinkMethod, (IMP)CountingRelink);
+        gRelinkCalls = 0;
+        gLastRelinkReason = nil;
+        @try {
+            A2DPSource *plain = [[A2DPSource alloc] initWithDevice:(IOBluetoothDevice *)[FakeBTDevice new] mode:SourceModePlay rate:48000
+                                                              file:nil seconds:0 systemAudio:NO];
+            FakeBTDevice *device = [FakeBTDevice new];
+            StreamController *controller = [[StreamController alloc] initWithDevice:(IOBluetoothDevice *)device virtualDevice:YES];
+            BOOL defaultsOn = plain.inheritACLPriority && controller.inheritACLPriority;
+            controller.inheritACLPriority = YES;
+            controller.inheritACLPriority = NO;
+            controller.inheritACLPriority = YES;
+            NSUInteger relinksBeforeStart = gRelinkCalls;
+            [controller start];
+            A2DPSource *first = GetObjectIvar(controller, "_session");
+            controller.inheritACLPriority = YES;
+            EXPECT(defaultsOn && relinksBeforeStart == 0 && first && first.inheritACLPriority && gRelinkCalls == 0,
+                   @"inheritACLPriority YES by default, handed to the session, no relink before start or for the same value (default=%d, relinks=%lu)",
+                   defaultsOn, (unsigned long)gRelinkCalls);
+
+            *(BOOL *)IvarAddress(controller, "_skipPassiveWarmupNext", "B") = YES;
+            controller.inheritACLPriority = NO;
+            BOOL clearedOnChange = !*(BOOL *)IvarAddress(controller, "_skipPassiveWarmupNext", "B");
+            EXPECT(gRelinkCalls == 1 && clearedOnChange && !first.inheritACLPriority && [gLastRelinkReason containsString:@"turned off"],
+                   @"turning inheritACLPriority off while running relinks once, clears _skipPassiveWarmupNext and reaches the session (relinks=%lu, cleared=%d, session=%d)",
+                   (unsigned long)gRelinkCalls, clearedOnChange, first.inheritACLPriority);
+
+            NSUInteger generation = *(NSUInteger *)IvarAddress(controller, "_generation", "Q");
+            [controller session:generation endedWithCode:SourceExitRelink];
+            A2DPSource *relinked = GetObjectIvar(controller, "_session");
+            EXPECT(relinked && relinked != first && relinked.relinking && !relinked.inheritACLPriority,
+                   @"the session after the relink starts with inheritACLPriority off (relinking=%d, inherit=%d)",
+                   relinked.relinking, relinked.inheritACLPriority);
+
+            *(BOOL *)IvarAddress(relinked, "_tornDown", "B") = YES;
+            [controller stopWithCompletion:nil];
+            controller.inheritACLPriority = YES;
+            EXPECT(gRelinkCalls == 1 && controller.inheritACLPriority, @"a change after stop relinks nothing (relinks=%lu)", (unsigned long)gRelinkCalls);
+        } @finally {
+            method_setImplementation(relinkMethod, originalRelink);
+            method_setImplementation(startMethod, originalStart);
+            gLastRelinkReason = nil;
+        }
     }
+
+    } @finally {
+        gFakeInheritACLPriority = YES;
+    }
+    return failures;
+}
+
+#pragma mark - Queue depth warm-up after a start (GitHub issue #19)
+
+// Capture queue above its normal cadence after START, in packets, the way the headphones in issue #19 make it build up: writes
+// block for the first blockSeconds while the headphones fill their buffer, the queue peaks at peakSeconds then (Bathys: 117-181
+// ms with the pre-START backlog dropped, SystemAudioSource dropBacklog) and drains at catch-up pace, 0.15 s per second
+// (kPaceCatchUpRate 1.15). congestedFrom >= 0: from then on the link takes nothing and the queue stays at peakSeconds.
+// Packets of adaptive SBC at 44.1 kHz: 5 frames of 128 samples (14.5 ms) in a 1021-byte packet
+static const double kWarmupPacketSeconds = 640.0 / 44100;
+
+static NSUInteger StartBacklogDepth(double t, double blockSeconds, double peakSeconds, double congestedFrom) {
+    double queued;
+    if (congestedFrom >= 0 && t >= congestedFrom) {
+        queued = peakSeconds;
+    } else if (t < blockSeconds) {
+        queued = peakSeconds * t / blockSeconds;
+    } else {
+        queued = MAX(0, peakSeconds - 0.15 * (t - blockSeconds));
+    }
+    return (NSUInteger)(queued / kWarmupPacketSeconds);
+}
+
+typedef struct {
+    double endedAt, depthAtEnd;
+    NSUInteger heldDepth;      // highest measured depth reported as 0 before the warm-up ended
+    NSUInteger reportedBefore; // highest depth reported before the warm-up ended (must be 0)
+    BOOL passedThrough;        // every report after the end is the measured depth
+    double lowestKbps, firstDropAt;
+} WarmupRun;
+
+// One stream from startAt to endAt on 2 ms adaptive bitrate ticks, as MediaStreamer pump drives it, with the measured depth
+// from depthAt and the first packet out at the first tick. Simulated time
+static WarmupRun RunWarmup(id<A2DPEncoder> encoder, double startAt, double endAt, BOOL waitForDrain, NSUInteger (^depthAt)(double t)) {
+    const double dt = 0.002;
+    WarmupRun run = { .lowestKbps = encoder.bitrateKbps, .firstDropAt = -1, .passedThrough = YES };
+    double startKbps = encoder.bitrateKbps;
+    MediaStreamerDepthWarmup warmup = MediaStreamerDepthWarmupBegin(startAt, waitForDrain);
+    long ticks = lround((endAt - startAt) / dt);
+    for (long n = 1; n <= ticks; n++) {
+        double elapsed = startAt + n * dt;
+        NSUInteger measured = depthAt(n * dt);
+        BOOL wasWarm = warmup.endedAt < 0;
+        NSUInteger reported = MediaStreamerDepthWarmupFilter(&warmup, elapsed, measured, YES);
+        if (wasWarm && warmup.endedAt < 0) {
+            run.heldDepth = MAX(run.heldDepth, measured);
+            run.reportedBefore = MAX(run.reportedBefore, reported);
+        } else if (reported != measured) {
+            run.passedThrough = NO;
+        }
+        [encoder tickAdaptiveBitrate:dt queueDepth:reported];
+        if (encoder.bitrateKbps < startKbps && run.firstDropAt < 0) run.firstDropAt = elapsed;
+        run.lowestKbps = MIN(run.lowestKbps, encoder.bitrateKbps);
+    }
+    run.endedAt = warmup.endedAt;
+    run.depthAtEnd = warmup.depthAtEnd;
+    return run;
+}
+
+// The first tick at or after from where depthAt reads 0 (-1 never before until)
+static double FirstDrained(double from, double until, NSUInteger (^depthAt)(double t)) {
+    const double dt = 0.002;
+    for (long n = lround(from / dt); n * dt < until; n++) {
+        if (depthAt(n * dt) == 0) return n * dt;
+    }
+    return -1;
+}
+
+// Adaptive SBC XQ at 44.1 kHz, as on the Ruark MR1 in issue #19 (top tier 507 kbps)
+static id<A2DPEncoder> MakeWarmupSbcEncoder(NSString *key) {
+    A2DPCodec *codec = [A2DPCodec codecWithID:CodecIDSBC];
+    CodecOptions *options = [CodecOptions new];
+    options.deviceAddress = key;
+    options.sbcXQ = YES;
+    options.sbcAdaptive = YES;
+    CodecConfiguration *configuration = [codec configurationForCapability:codec.fullCapabilityElement sampleRate:44100 options:options];
+    NSString *error = nil;
+    id<A2DPEncoder> encoder = configuration ? [codec encoderForConfiguration:configuration outMTU:kOutMTU options:options error:&error] : nil;
+    return [encoder respondsToSelector:@selector(tickAdaptiveBitrate:queueDepth:)] ? encoder : nil;
+}
+
+// MediaStreamerDepthWarmup with adaptive SBC (BitrateAdapter) at 44.1 kHz, in simulated time:
+// 1. Writes block 0.5 s after START and the queue drains at 1.15x: still 7 packets at 1 s, which with the former fixed 1 s
+//    warm-up dropped 507 -> 364 kbps at once and 298 half a second later (issue #19). Now nothing is reported until the queue
+//    has drained, the warm-up ends at the first depth of 0 after 1 s, and every depth after that goes through as measured.
+//    A 0 before any packet went out does not end it
+// 2. The queue never drains (congestion from the start): the warm-up ends at the 3 s limit and adaptive bitrate steps down
+//    at once; a queue that drained once ends it there, and congestion right after is reported, not held until 3 s
+// 3. A resume from idle (pause, then start) waits for its own start backlog again: the same start twice on one encoder keeps
+//    the top tier. MediaStreamer start arms the warm-up for live capture on every start, also after one that ended, and keeps
+//    the fixed 1 s for file playback
+static int TestDepthWarmup(void) {
+    int failures = 0;
+    printf("depth-warmup\n");
+    NSUInteger (^startBacklog)(double) = ^NSUInteger(double t) { return StartBacklogDepth(t, 0.5, 0.18, -1); };
+    double drainedAt = FirstDrained(1.0, 3.0, startBacklog);
+    EXPECT(startBacklog(1.0) >= 6 && drainedAt > 1.0 && drainedAt < 3.0,
+           @"model: %lu packets queued 1 s after START (issue #19: 7), drained at %.3f s", (unsigned long)startBacklog(1.0), drainedAt);
+
+    @autoreleasepool {
+        id<A2DPEncoder> fixed = MakeWarmupSbcEncoder(@"unit/depth-warmup/fixed");
+        if (!fixed) {
+            EXPECT(NO, @"adaptive SBC encoder at 44.1 kHz");
+            return failures;
+        }
+        double top = fixed.bitrateKbps;
+        EXPECT(top > 500 && top < 510, @"adaptive SBC XQ at 44.1 kHz starts at %.1f kbps (issue #19: 507)", top);
+        WarmupRun old = RunWarmup(fixed, 0, 12, NO, startBacklog);
+        EXPECT(old.firstDropAt >= 1.0 && old.firstDropAt < 1.01 && old.lowestKbps < top,
+               @"the former fixed 1 s warm-up: %.0f -> %.0f kbps from %.3f s (the bug this guards against)", top, old.lowestKbps,
+               old.firstDropAt);
+    }
+    @autoreleasepool {
+        id<A2DPEncoder> sbc = MakeWarmupSbcEncoder(@"unit/depth-warmup/drain");
+        double top = sbc.bitrateKbps;
+        WarmupRun run = RunWarmup(sbc, 0, 12, YES, startBacklog);
+        EXPECT(run.reportedBefore == 0 && run.heldDepth >= 6, @"depth 0 reported while the start backlog drains (up to %lu packets held back)",
+               (unsigned long)run.heldDepth);
+        EXPECT(fabs(run.endedAt - drainedAt) < 1e-9 && run.depthAtEnd == 0,
+               @"warm-up ended at the first depth of 0 after 1 s (%.3f s, drained at %.3f s)", run.endedAt, drainedAt);
+        EXPECT(run.passedThrough, @"every depth after the warm-up is reported as measured");
+        EXPECT(run.firstDropAt < 0 && run.lowestKbps == top, @"adaptive SBC stays at %.0f kbps (lowest %.0f)", top, run.lowestKbps);
+    }
+    MediaStreamerDepthWarmup early = MediaStreamerDepthWarmupBegin(0, YES);
+    NSUInteger before = MediaStreamerDepthWarmupFilter(&early, 1.0, 0, NO);
+    BOOL heldWithoutPacket = early.endedAt < 0;
+    NSUInteger after = MediaStreamerDepthWarmupFilter(&early, 1.002, 0, YES);
+    EXPECT(before == 0 && heldWithoutPacket && after == 0 && fabs(early.endedAt - 1.002) < 1e-9,
+           @"a 0 before the first packet went out does not end the warm-up, the next one does (ended at %.3f s)", early.endedAt);
+
+    @autoreleasepool {
+        id<A2DPEncoder> sbc = MakeWarmupSbcEncoder(@"unit/depth-warmup/congested");
+        double top = sbc.bitrateKbps;
+        WarmupRun run = RunWarmup(sbc, 0, 4, YES, ^NSUInteger(double t) { return StartBacklogDepth(t, 0.5, 0.18, 0.3); });
+        EXPECT(run.endedAt >= 3.0 && run.endedAt < 3.0 + 0.002 + 1e-9 && run.depthAtEnd >= 6,
+               @"a queue that never drains ends the warm-up at the 3 s limit (%.3f s, depth %.0f reported)", run.endedAt, run.depthAtEnd);
+        EXPECT(run.reportedBefore == 0 && run.passedThrough, @"depth 0 until the limit, as measured from it");
+        EXPECT(run.firstDropAt >= 3.0 && run.firstDropAt < 3.01 && run.lowestKbps < top,
+               @"adaptive SBC steps down at the limit (%.0f -> %.0f kbps at %.3f s)", top, run.lowestKbps, run.firstDropAt);
+    }
+    @autoreleasepool {
+        id<A2DPEncoder> sbc = MakeWarmupSbcEncoder(@"unit/depth-warmup/drained-then-congested");
+        double top = sbc.bitrateKbps;
+        WarmupRun run = RunWarmup(sbc, 0, 4, YES, ^NSUInteger(double t) { return t < 1.2 ? (NSUInteger)0 : (NSUInteger)7; });
+        EXPECT(fabs(run.endedAt - 1.0) < 0.003 && run.passedThrough, @"a drained queue ends the warm-up at 1 s (%.3f s)", run.endedAt);
+        EXPECT(run.firstDropAt >= 1.2 && run.firstDropAt < 1.21 && run.lowestKbps < top,
+               @"congestion right after is reported at once (%.0f -> %.0f kbps at %.3f s), not held until 3 s", top, run.lowestKbps,
+               run.firstDropAt);
+    }
+    @autoreleasepool {
+        id<A2DPEncoder> sbc = MakeWarmupSbcEncoder(@"unit/depth-warmup/resume");
+        double top = sbc.bitrateKbps;
+        WarmupRun first = RunWarmup(sbc, 0, 12, YES, startBacklog);
+        // Paused at 12 s (idle suspend), started again: MediaStreamer start keeps the elapsed time of the audio sent so far
+        WarmupRun resumed = RunWarmup(sbc, 12, 24, YES, startBacklog);
+        EXPECT(first.firstDropAt < 0 && resumed.firstDropAt < 0 && resumed.lowestKbps == top,
+               @"resumed from idle: the warm-up waits for the new start backlog again, %.0f kbps kept (lowest %.0f)", top, resumed.lowestKbps);
+        EXPECT(resumed.reportedBefore == 0 && fabs(resumed.endedAt - (12 + drainedAt)) < 1e-6,
+               @"resumed warm-up ended %.3f s after the resume (first start: %.3f s)", resumed.endedAt - 12, first.endedAt);
+    }
+
+    // MediaStreamer start arms it: on every start for live capture, fixed for file playback. Nothing is captured, so no packet
+    // goes out and the warm-up cannot end while the streamer runs; read with the media thread joined (pause)
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        EXPECT(NO, @"socketpair (errno %d)", errno);
+        return failures;
+    }
+    @autoreleasepool {
+        L2CAPSocket *socket = [[L2CAPSocket alloc] initWithFD:fds[0] outMTU:kOutMTU];
+        NSString *error = nil;
+        id<A2DPEncoder> encoder = MakeEncoder(CodecIDLDAC, 48000, @"unit/depth-warmup/streamer", &error);
+        SystemAudioSource *capture = MakeCaptureSource(48000);
+        MediaStreamer *streamer = [[MediaStreamer alloc] initWithSocket:socket rate:48000 source:capture encoder:encoder label:@"depth-warmup"];
+        MediaStreamerDepthWarmup *state = IvarAddress(streamer, "_depthWarmup", "{MediaStreamerDepthWarmup=");
+        [streamer start];
+        [streamer pause];
+        MediaStreamerDepthWarmup armed = *state;
+        EXPECT(armed.waitsForDrain && armed.endedAt < 0 && fabs(armed.holdUntil - armed.startedAt - 1) < 1e-9 &&
+               fabs(armed.limit - armed.startedAt - 3) < 1e-9,
+               @"live capture start: waits for the drain, 1 s hold, 3 s limit (%.3f / %.3f s after the start)",
+               armed.holdUntil - armed.startedAt, armed.limit - armed.startedAt);
+        // As if the warm-up had ended before the pause (idle suspend after a while of streaming)
+        state->waitsForDrain = NO;
+        state->endedAt = armed.startedAt + 1.7;
+        [streamer start];
+        [streamer pause];
+        EXPECT(state->waitsForDrain && state->endedAt < 0 && fabs(state->holdUntil - state->startedAt - 1) < 1e-9 &&
+               fabs(state->limit - state->startedAt - 3) < 1e-9,
+               @"started again after a pause: armed again (waits %d, ended at %.3f, hold %.3f s, limit %.3f s)", state->waitsForDrain,
+               state->endedAt, state->holdUntil - state->startedAt, state->limit - state->startedAt);
+
+        ToneSource *tone = [[ToneSource alloc] initWithRate:48000 seconds:1];
+        MediaStreamer *file = [[MediaStreamer alloc] initWithSocket:socket rate:48000 source:tone encoder:encoder label:@"depth-warmup-file"];
+        MediaStreamerDepthWarmup *fileState = IvarAddress(file, "_depthWarmup", "{MediaStreamerDepthWarmup=");
+        [file start];
+        [file pause];
+        EXPECT(!fileState->waitsForDrain && fabs(fileState->holdUntil - fileState->startedAt - 1) < 1e-9,
+               @"file playback keeps the fixed 1 s warm-up");
+        [socket close];
+    }
+    close(fds[1]);
     return failures;
 }
 
@@ -3839,7 +4115,7 @@ int main(void) {
         uint64_t began = mach_absolute_time();
         int failures = 0;
         // The experiments' stored values, put back at the end
-        NSArray<NSString *> *experimentKeys = @[BBExperimentSlowABRKey, BBExperimentInheritACLPriorityKey, BBExperimentShortPacketsKey];
+        NSArray<NSString *> *experimentKeys = @[BBExperimentSlowABRKey, kRetiredInheritACLPriorityKey, BBExperimentShortPacketsKey];
         NSDictionary<NSString *, id> *storedExperiments = [[NSUserDefaults standardUserDefaults] dictionaryWithValuesForKeys:experimentKeys];
         printf("environment\n");
         failures += SetSlowRecovery(NO);
@@ -3850,7 +4126,7 @@ int main(void) {
             failures += TestChunkEstimator() + TestOverflowTrim() + TestUpsampledChunks() + TestWallClockAbr() + TestLdacDeadband() +
                         TestLdacSlowRecovery() + TestShortPacketMTU() + TestMediaThreadLifecycle() + TestPutS24BitExact() + TestPartialWrite() +
                         TestSbcMTUSwitch() + TestExperimentSwitches() + TestMusicOutputChoice() + TestNativeWarmup() +
-                        TestPassiveWarmupStateMachine();
+                        TestPassiveWarmupStateMachine() + TestDepthWarmup();
         }
 
         NSArray *healthy = @[@[@0, @(kHealthyKbps)]];
@@ -3963,6 +4239,7 @@ int main(void) {
             { CodecIDLDAC, 2, 396 },  // from 990 (or 660): 3 packets is the HQ/SQ safety step, 6 the critical one, every 20 ms
             { CodecIDSBC, 2, 255 },   // BitrateAdapter: two tiers at 6 packets, then one more after 0.5 s
             { CodecIDAAC, 2, 192 },
+            { CodecIDLHDCV5, 2, 320 },  // BitrateAdapter over 900/850…525/500/400/320/256 from 500: two tiers at 6 packets, then one more
         };
         for (size_t i = 0; i < sizeof blockedCases / sizeof blockedCases[0]; i++) {
             NSString *name = [NSString stringWithFormat:@"%@-48k-2400-blocked", blockedCases[i].codec];

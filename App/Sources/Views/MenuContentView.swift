@@ -14,6 +14,8 @@ struct MenuContentView: View {
             SetupCard()
             if showsCard {
                 NowPlayingCard()
+                // Unified Controls card (plugin controls, button commands, and inline critical failure notice)
+                HeadsetPluginControlsSection()
             }
             DeviceList()
             OutputRow()
@@ -76,6 +78,7 @@ extension AppModel {
         if driverState != .current { return String(localized: "Finish setup to start") }
         guard let device = activeDevice else { return String(localized: "Choose your headphones below") }
         let name = device.name
+        if inCallHandover { return String(localized: "\(name) is in a call through macOS") }
         switch status {
         case .streaming:
             let codec = Format.codecName(configuration?.codec)
@@ -279,7 +282,7 @@ struct NowPlayingCard: View {
                         .lineLimit(2).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
                         .help(Text(verbatim: model.activeDevice?.name ?? ""))
                     HStack(spacing: 5) {
-                        StatusDot(color: statusColor, pulsing: model.status == .connecting || model.status == .waitingHeadset)
+                        StatusDot(color: statusColor, pulsing: !model.inCallHandover && (model.status == .connecting || model.status == .waitingHeadset))
                         Text(statusText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     }
                     .help(Text(verbatim: statusHelp))
@@ -463,6 +466,7 @@ struct NowPlayingCard: View {
     }
 
     private var statusText: String {
+        if model.inCallHandover { return String(localized: "In a call through macOS") }
         switch model.status {
         case .streaming: return String(localized: "Streaming")
         case .idle: return String(localized: "Connected · paused while silent")
@@ -478,6 +482,7 @@ struct NowPlayingCard: View {
 
     // When it can't connect, explain why and what to do
     private var connectionHint: LocalizedStringKey? {
+        if model.inCallHandover { return nil }
         switch model.status {
         // No answer to paging: powered off, or single-connection headphones currently connected to a phone (same when multipoint is full)
         case .waitingHeadset:
@@ -494,6 +499,8 @@ struct NowPlayingCard: View {
     }
 
     private var statusColor: Color {
+        // As connected through macOS, also while the session that hands them over still closes
+        if model.inCallHandover { return .blue }
         switch model.status {
         case .streaming: return .green
         case .idle: return .mint
@@ -525,14 +532,15 @@ struct BitrateFigure: View {
     }
 }
 
-// Connect (or Retry Now after a failed attempt): Blue Bloom never connects or retries on its own
+// Connect (or Retry Now after a failed attempt): Blue Bloom never connects or retries on its own. During a call handover nothing
+// failed: Connect takes the headphones back
 struct ConnectRow: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         HStack(spacing: 8) {
             Spacer()
-            if model.status == .standby {
+            if model.status == .standby || model.inCallHandover {
                 Button("Connect") { model.connectNow() }
                     .controlSize(.small)
             } else {
@@ -556,7 +564,7 @@ struct CodecPicker: View {
                 Menu {
                     CodecChoices(address: address)
                 } label: {
-                    Text(record.preferredCodec.map { CodecInfo.of($0).name } ?? String(localized: "Automatic"))
+                    Text(record.availablePreferredCodec.map { CodecInfo.of($0).name } ?? String(localized: "Automatic"))
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
@@ -618,8 +626,8 @@ struct CodecChoices: View {
 
     var body: some View {
         let record = model.devices.record(address)
-        let available = model.availableCodecs
-        Picker(selection: Binding(get: { record.preferredCodec }, set: { model.setPreferredCodec($0, for: address) })) {
+        let available = model.availableCodecs(for: record)
+        Picker(selection: Binding(get: { record.availablePreferredCodec }, set: { model.setPreferredCodec($0, for: address) })) {
             Text("Automatic (best available)").tag(CodecID?.none)
             ForEach(available, id: \.self) { codec in
                 Text(verbatim: CodecInfo.of(codec).name).tag(CodecID?.some(codec))
@@ -628,7 +636,7 @@ struct CodecChoices: View {
             Text("Codec")
         }
         .pickerStyle(.inline)
-        if available.isEmpty {
+        if record.codecs.isEmpty {
             Text("Codecs appear after the first connection")
         }
     }
@@ -670,7 +678,9 @@ struct QualityChoices: View {
             Text("\(codec.displayName) quality")
         }
         .pickerStyle(.inline)
-        if settings.preset(for: codec)?.isHighestFixed(in: presets) == true, presets.contains(where: \.isAdaptive) {
+        // A fixed tier at or above what Adaptive reaches (the highest fixed tier, or LHDC V5 900 and 1000 kbps) has no room to step down
+        if let adaptive = presets.first(where: \.isAdaptive), let current = settings.preset(for: codec), !current.isAdaptive,
+           current.isHighestFixed(in: presets) || current.kbps >= adaptive.kbps {
             Text("Can drop out when the link is busy; Adaptive is steadier")
         }
     }
@@ -804,11 +814,13 @@ struct DeviceRow: View {
                     // Truncate in the middle (keeping distinguishing tails like "#2 - Find My"); hovering shows the full name
                     Text(device.name).font(.system(size: 12, weight: active ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
                         .help(Text(verbatim: device.name))
-                    if record.codecs.isEmpty {
+                    // Badges for the codecs we can stream to these headphones; none (not detected yet, or none usable) shows the subtitle
+                    // instead, except in macOS mode, whose badge row still carries the macOS label
+                    let codecs = model.availableCodecs(for: record)
+                    if record.codecs.isEmpty || (codecs.isEmpty && record.mode != .system) {
                         Text(subtitle(record: record, active: active)).font(.system(size: 10.5)).foregroundStyle(.secondary)
                     } else {
                         // Codec badges can't shrink; when they don't fit, show fewer from the low-priority end, otherwise the row widens the panel and shifts all content left
-                        let codecs = chips(record)
                         ViewThatFits(in: .horizontal) {
                             ForEach((0...codecs.count).reversed(), id: \.self) { count in
                                 badges(Array(codecs.prefix(count)), record: record, active: active)
@@ -852,11 +864,6 @@ struct DeviceRow: View {
         }
     }
 
-    private func chips(_ record: DeviceRecord) -> [CodecID] {
-        let supported = Set(record.codecs.compactMap(\.codec))
-        return model.settings.codecPriority.filter(supported.contains)
-    }
-
     private func subtitle(record: DeviceRecord, active: Bool) -> String {
         if record.mode == .system { return String(localized: "Handled by macOS") }
         return device.isConnected ? String(localized: "Connected") : String(localized: "Not connected")
@@ -877,8 +884,8 @@ struct DeviceMenu: View {
         } label: {
             Text("Connection")
         }
-        let supported = model.settings.codecPriority.filter(Set(record.codecs.compactMap(\.codec)).contains)
-        Picker(selection: Binding(get: { record.preferredCodec }, set: { model.setPreferredCodec($0, for: address) })) {
+        let supported = model.availableCodecs(for: record)
+        Picker(selection: Binding(get: { record.availablePreferredCodec }, set: { model.setPreferredCodec($0, for: address) })) {
             Text("Automatic").tag(CodecID?.none)
             ForEach(supported, id: \.self) { codec in
                 Text(verbatim: CodecInfo.of(codec).name).tag(CodecID?.some(codec))

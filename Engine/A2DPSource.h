@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <IOBluetooth/IOBluetooth.h>
 #import "A2DPCodec.h"
+#import "HeadsetCommands.h"
 #import "MediaStreamer.h"
 #import "NativeWarmup.h"
 
@@ -48,7 +49,7 @@ typedef NS_ENUM(NSInteger, SourceTakeoverMethod) {
 
 typedef struct {
     SourceTakeoverMethod method;
-    ACLWarmupState warmup;  // The inherit-acl-priority experiment (NativeWarmup); only in place
+    ACLWarmupState warmup;  // The ACL priority warmup (inheritACLPriority, NativeWarmup); only in place
     double warmupMs;        // What the warmup added before the forced disconnect; 0 when there was none
 } SourceTakeover;
 
@@ -64,7 +65,7 @@ enum {
     SourceExitHeadsetBusy = 11,
     SourceExitRetryNow = 12,        // User clicked "Retry Now": end the current session and start a new one immediately
     SourceExitStallRecovery = 14,   // Media channel stalled and headphones did not answer ABORT: force baseband disconnect and reconnect actively
-    SourceExitRelink = 15,          // An experiment that only counts on a new link changed: the link was dropped, connect again
+    SourceExitRelink = 15,          // A setting that only counts on a new link changed: the link was dropped, connect again
 };
 
 // UID of the virtual device, matches kDeviceUID in Driver/BlueBloomDevice.c
@@ -74,6 +75,8 @@ extern NSString *const VirtualDeviceUID;
 // (vendor ID and its source, product ID, version), e.g. "class 0x240404, vendor 0x000A (Bluetooth SIG), product 0xFFFF, version 0xFFFF".
 // Read from macOS's SDP cache, so it also works while the headphones are not connected (if they were connected before).
 NSString *A2DPDeviceIdentity(IOBluetoothDevice *device);
+// The vendor and product ID of that Device ID record; NO when the headphones have none (or macOS has not read it yet)
+BOOL A2DPDeviceIDs(IOBluetoothDevice *device, uint16_t *_Nullable vendorID, uint16_t *_Nullable productID);
 
 extern const double A2DPDefaultIdleSuspendSeconds;
 
@@ -96,7 +99,7 @@ A2DPIdleStep A2DPIdleStepFor(BOOL streaming, BOOL resumable, double quietSeconds
 @property (nonatomic, copy) CodecOptions *options;
 // YES: don't ask bluetoothd to connect, wait until the link comes up by itself (the headphones power on and connect to this Mac,
 // or bluetoothd reconnects after the link dropped) and grab the channels then; a link that is already up is left alone until
-// it goes down. With inherit-acl-priority enabled (and skipPassiveWarmup NO), waits for macOS to connect native A2DP first
+// it goes down. With inheritACLPriority on (and skipPassiveWarmup NO), waits for macOS to connect native A2DP first
 // and takes that link over in place; if that in-place takeover fails after forcing macOS off the link (ACL dropped or grabbing
 // on the link failed), sets passiveWarmupDroppedLink so the next passive round falls back once to direct grabbing
 // (skipPassiveWarmup) instead of repeating a forced-disconnect loop. Otherwise grabs the channels directly for that one round:
@@ -106,6 +109,13 @@ A2DPIdleStep A2DPIdleStepFor(BOOL streaming, BOOL resumable, double quietSeconds
 // With waitForLink: skip waiting for macOS native A2DP and grab the channels directly for this session (set for one round
 // after a passive in-place takeover failed, to avoid a reconnect-disconnect loop)
 @property (nonatomic) BOOL skipPassiveWarmup;
+// Before taking the link over from macOS, play silence through macOS's own A2DP output and force the disconnect while it is
+// still playing: bluetoothd raises the link's priority in the controller when its stream starts and only lowers it after a
+// regular suspend, so the link is handed over still raised (NativeWarmup, GitHub issue #18). Also decides whether a passive
+// session waits for macOS to connect native A2DP first (waitForLink). YES by default (Settings › Advanced in the app). Main
+// queue: read when the session decides how to take the link, so a change counts from the next takeover; the priority lives as
+// long as the link, so StreamController drops the link when it changes (relinkWithReason:)
+@property (nonatomic) BOOL inheritACLPriority;
 // With waitForLink: if the link is up when the session starts, release it once (unless macOS has the headphones' audio); set
 // after a session whose headphones left (headphonesLeft), since bluetoothd keeps that link up
 @property (nonatomic) BOOL releaseLingeringLink;
@@ -120,6 +130,43 @@ A2DPIdleStep A2DPIdleStepFor(BOOL streaming, BOOL resumable, double quietSeconds
 @property (nonatomic, readonly) BOOL passiveWarmupDroppedLink;
 // Change options while streaming (e.g. the user switched codec): if the chosen codec or its parameters change, close the stream and reconfigure without disconnecting the headphones
 - (void)updateOptions:(CodecOptions *)options;
+// Runs commands now, on this session's link, after those already under way (one RFCOMM request at a time).
+// completion (main queue, optional): outcomes by command identifier; all "not run" when the session has no link
+- (void)sendCommands:(NSArray<HeadsetCommand *> *)commands completion:(nullable void (^)(NSDictionary<NSString *, NSNumber *> *outcomes))completion;
+// The same with a report per command (HeadsetCommandReport: why it failed, what was written and answered). How they went is
+// the caller's to report: commandOutcomeHandler and commandReportHandler hear only of what the session runs of its own accord
+- (void)sendCommands:(NSArray<HeadsetCommand *> *)commands
+    reportCompletion:(nullable void (^)(NSDictionary<NSString *, HeadsetCommandReport *> *reports))completion;
+// Commands of the plan that run of the session's own accord though another starts them (StreamController, before giving the
+// headphones up): as sendCommands:completion:, and reported through commandOutcomeHandler and commandReportHandler too
+- (void)sendAutomaticCommands:(NSArray<HeadsetCommand *> *)commands completion:(nullable void (^)(NSDictionary<NSString *, NSNumber *> *outcomes))completion;
+// NO while the session has no link to the headphones (not started, between rounds, stopping)
+@property (nonatomic, readonly) BOOL canSendCommands;
+// YES once stopWithReason:exitCode: has been called and the session is tearing down
+@property (nonatomic, readonly, getter=isStopping) BOOL stopping;
+// YES when a command with the same action was run before a codec was chosen on this connection
+- (BOOL)ranWhileConnecting:(HeadsetCommand *)command;
+// The commands for these headphones (see HeadsetCommands.h). The session runs those whose moment is its own: before a codec is
+// chosen (once per session; the codecs are then read again, on the same link or after a reconnect, and that answer is acted
+// on), once a codec is set, and when the stream starts and pauses. The others are run by whoever knows their moment
+// (StreamController, the app). nil or empty: nothing is run
+@property (nonatomic, copy, nullable) HeadsetCommandPlan *commandPlan;
+// How a command of the plan that the session ran of its own accord went (main queue), by its identifier; not for commands
+// handed to sendCommands:reportCompletion:, whose caller reports them
+@property (nonatomic, copy, nullable) void (^commandOutcomeHandler)(NSString *identifier, HeadsetCommandOutcome outcome);
+// The same, as reports (main queue)
+@property (nonatomic, copy, nullable) void (^commandReportHandler)(NSString *identifier, HeadsetCommandReport *report);
+// Which of the plan's commands for a moment still run automatically (HeadsetHealthMonitor drops a critical command whose
+// retries ran out on this connection); nil: all of them
+@property (nonatomic, copy, nullable) NSArray<HeadsetCommand *> *_Nonnull (^automaticCommandFilter)(NSArray<HeadsetCommand *> *commands);
+// Set before start: the same headphones had a link earlier while the app ran, which they lost. The plan's commands for
+// "reconnected" then run with those for "linkReady"
+@property (nonatomic) BOOL reconnection;
+// Once the headphones accepted the codec (codecSelected, when the plan's linkReady commands run): the link is ready for
+// controls (main queue)
+@property (nonatomic, copy, nullable) dispatch_block_t linkReadyHandler;
+// When this session handed connect commands to the headphones (mach_absolute_time); 0 while it has sent none
+@property (nonatomic, readonly) uint64_t connectCommandsSentTicks;
 // Desired sample rate (the source track's sample rate or a value fixed by the user); 0 means use the capture source's current sample rate.
 // In virtual device mode the session sets the virtual device's nominal sample rate to the closest value supported by the chosen codec
 @property (nonatomic) double desiredSampleRate;
@@ -149,13 +196,16 @@ A2DPIdleStep A2DPIdleStepFor(BOOL streaming, BOOL resumable, double quietSeconds
 @property (nonatomic, readonly) uint16_t effectiveMTU;
 // Outgoing MTU of the media channel itself (0 when there is no stream)
 @property (nonatomic, readonly) uint16_t channelMTU;
-// How this session got the link, and whether the inherit-acl-priority warmup ran
+// How this session got the link, and whether the ACL priority warmup (inheritACLPriority) ran
 @property (nonatomic, readonly) SourceTakeover takeover;
-// The short-packets experiment changed: apply the effective MTU to the running encoder in place. Nothing without a stream
 - (void)shortPacketsChanged;
 // Close the stream, drop the link, wait until it is really down (so nothing set on it survives) and end with
 // SourceExitRelink. Returns NO, doing nothing, while no link has been taken over yet or the session is already ending
 - (BOOL)relinkWithReason:(NSString *)reason;
+// Close the stream and hand the headphones to macOS, as when none of their codecs beats the system's: drop the link, then ask
+// bluetoothd for one ordinary connection, so it connects A2DP, HFP and AVRCP as usual; ends with SourceExitHandedToSystem.
+// Returns NO, doing nothing, while no link has been taken over yet or the session is already ending
+- (BOOL)handToSystemWithReason:(NSString *)reason;
 // Ahead of radio activity known to be coming: an adaptive bitrate holds one tier lower for this long (codecs with BitrateAdapter,
 // and LDAC's own adaptive bitrate). Nothing when not streaming or at a fixed bitrate
 - (void)braceFor:(double)seconds;
@@ -163,6 +213,10 @@ A2DPIdleStep A2DPIdleStepFor(BOOL streaming, BOOL resumable, double quietSeconds
 @property (nonatomic, readonly) double headsetDelayMs;
 // UUID bluetoothd assigns to these headphones (macOS uses it as the accessory identifier when publishing the headphones' power source); nil until found
 @property (nonatomic, readonly, nullable) NSUUID *deviceIdentifier;
+// Whether the headphones offer the hands-free profile (HFP), which a call needs for their microphone: what this session knows
+// (it holds or looked up their HFP channel), else bluetoothd's service list, else macOS's SDP cache, which can still be empty
+// right after launch. May ask bluetoothd (synchronous); main queue
+@property (nonatomic, readonly) BOOL offersHandsfree;
 
 // Called after capabilities are queried (main queue), for caching and UI display; return NO to not stream and hand the headphones back to macOS (the session ends with SourceExitHandedToSystem)
 @property (nonatomic, copy, nullable) BOOL (^capabilitiesHandler)(NSArray<RemoteCodec *> *codecs);
@@ -177,10 +231,13 @@ A2DPIdleStep A2DPIdleStepFor(BOOL streaming, BOOL resumable, double quietSeconds
 @property (nonatomic, copy, nullable) void (^statusHandler)(LinkStatus status, double sampleRate, int batteryPercent);
 // When the headphones' AVRCP channel is grabbed and they support absolute volume, reports headphone volume 0–127; reports -1 when the AVRCP channel is lost
 @property (nonatomic, copy, nullable) void (^remoteVolumeHandler)(int volume);
-// Headphone button presses (AvrcpOperation values)
-@property (nonatomic, copy, nullable) void (^remoteOperationHandler)(uint8_t operation);
+// Headphone button presses (AvrcpOperation values); soundPlaying says whether sound was streaming within the last second,
+// for a handler that turns play and pause into a toggle
+@property (nonatomic, copy, nullable) void (^remoteOperationHandler)(uint8_t operation, BOOL soundPlaying);
 // Set headphone volume 0–127 via AVRCP; returns NO when there is no AVRCP channel
 - (BOOL)setRemoteVolume:(int)volume;
+// Gracefully closes any open RFCOMM headset command channel without ending the audio session (e.g. before macOS sleeps)
+- (void)closeCommandLink;
 - (void)start;
 - (void)stopWithReason:(NSString *)reason exitCode:(int)exitCode;
 @end

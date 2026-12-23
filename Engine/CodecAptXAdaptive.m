@@ -327,6 +327,10 @@ static BOOL Switching(const struct aptx_stream *stream, struct aptx_config confi
     }
 }
 
+- (void)restartAdaptiveBitrate {
+    [_adapter restartProbing];
+}
+
 - (void)braceFor:(double)seconds {
     [_adapter braceFor:seconds];
 }

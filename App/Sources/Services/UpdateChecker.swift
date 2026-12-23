@@ -17,9 +17,9 @@ enum UpdateState: Equatable {
 }
 
 enum UpdateChecker {
-    static let projectURL = URL(string: "https://github.com/theaAU/bluebloom")!
-    static let releasesURL = URL(string: "https://github.com/theaAU/bluebloom/releases/latest")!
-    static let latestReleaseAPI = URL(string: "https://api.github.com/repos/theaAU/bluebloom/releases/latest")!
+    static let projectURL = URL(string: "https://github.com/jujuforce/bluebloom")!
+    static let releasesURL = URL(string: "https://github.com/jujuforce/bluebloom/releases/latest")!
+    static let latestReleaseAPI = URL(string: "https://api.github.com/repos/jujuforce/bluebloom/releases/latest")!
     static let autoCheckInterval: TimeInterval = 24 * 60 * 60
 
     private static let etagKey = "UpdateCheckETag"
@@ -87,7 +87,7 @@ enum UpdateChecker {
         guard let raw, let url = URL(string: raw),
               url.scheme == "https",
               url.host?.lowercased() == "github.com",
-              url.path.lowercased().hasPrefix("/theaau/bluebloom/")
+              url.path.lowercased().hasPrefix("/jujuforce/bluebloom/")
         else {
             return releasesURL
         }

@@ -85,6 +85,18 @@ cc_binary(
     ],
 )
 
+# LHDC V5 conformance test (no decoder under a usable license, so no round trip): the encoder library's output must match
+# digests made from the AOSP Rust encoder it was ported from, byte for byte; then lhdcv5_a2dp packet structure, timestamps,
+# on-air bitrate, bitrate switches, headphone limits, the 16-bit path, rejected configurations, encode time.
+# bazel run //tools/codectest:lhdcv5_conformance; exit code is 0 when everything passes
+cc_binary(
+    name = "lhdcv5_conformance",
+    testonly = True,
+    srcs = ["lhdcv5_conformance.c"],
+    copts = ["-std=gnu11"],
+    deps = ["//third_party/liblhdcv5:lhdcv5"],
+)
+
 # AAC round-trip test: AACEncoder encode, wrap in LATM → independently parse StreamMuxConfig, PayloadLengthInfo → cross-check with the system LATM parser →
 # decode with AudioConverter → SNR, bitrate, max AU, encode time. bazel run //tools/codectest:aac_roundtrip; exit code is 0 when everything passes.
 # AACEncoder.h/.m are symlinks into Engine/: compile these two files directly instead of depending on all of //Engine (Engine has no exports_files, so cross-package references are not visible)
@@ -132,6 +144,77 @@ cc_binary(
     deps = [":rate_converter_lib"],
 )
 
+# Adaptive bitrate policy test: Engine/BitrateAdapter on simulated time against a model link → backoff of a big step the link never
+# holds (LHDC V5 480 → 900 kbps), small steps staying at the cap, late failures, holding, restartProbing, saved results. Runs in
+# about a second. bazel test //tools/codectest:bitrate_adapter or bazel run //tools/codectest:bitrate_adapter; exit code is 0
+# when everything passes
+objc_library(
+    name = "bitrate_adapter_lib",
+    testonly = True,
+    srcs = ["bitrate_adapter.m"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "bitrate_adapter",
+    size = "small",
+    deps = [":bitrate_adapter_lib"],
+)
+
+# Connect command parsing test: Engine/HeadsetCommands, the hexadecimal text the user types and the command-line form
+# "<channel>:<hex>" → accepted spellings, refused ones, copies; plugin files read, written and refused. Then commands run
+# against a local socket standing in for the headphones' RFCOMM channel (answers, timeouts, retries, conditions, channels that
+# do not open), and which commands of several plugins run for the same headphones. Format 3: checksum check values and the
+# HUAWEI frame, frame templates, controls and their values, what is refused, 2000 damaged plugin files, nack, backoff, MTU and
+# failure kinds when running. No headphones needed, about 10 s.
+# bazel test //tools/codectest:headset_commands or bazel run //tools/codectest:headset_commands; exit code is 0 when
+# everything passes
+objc_library(
+    name = "headset_commands_lib",
+    testonly = True,
+    srcs = ["headset_commands.m"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "headset_commands",
+    size = "small",
+    deps = [":headset_commands_lib"],
+)
+
+# Headset control state, channel and health test: known/pending/error after each way a write or read ends, writes gathered
+# 150 ms apart, priorities, 10 s busy, frame rate, lost and ready links, failure counting with its 30 minute cooldown, the
+# diagnostics buffer. On a clock the test moves, against mock headphones: no Bluetooth, no waiting.
+# bazel test //tools/codectest:headset_controls or bazel run //tools/codectest:headset_controls; exit code is 0 when
+# everything passes
+objc_library(
+    name = "headset_controls_lib",
+    testonly = True,
+    srcs = ["headset_controls.m"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "headset_controls",
+    size = "small",
+    deps = [":headset_controls_lib"],
+)
+
+# Offline plugin dry-run engine test: static inspection (JSON line/column, capability warnings), full command & control
+# frame compilation (sequence rollover, MTU thresholds), condition/priority simulation, and mock RX reply testing.
+objc_library(
+    name = "headset_plugin_dryrun_lib",
+    testonly = True,
+    srcs = ["headset_plugin_dryrun.m"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "headset_plugin_dryrun",
+    size = "small",
+    deps = [":headset_plugin_dryrun_lib"],
+)
+
 # Live capture streaming test: MediaStreamer fed in Core Audio sized bursts (50-85 ms IO buffers) through SystemAudioSource,
 # writing into a socketpair read by a simulated link (healthy, then throttled and released) → send pacing, queue depth, LDAC
 # ABR and BitrateAdapter (SBC) tier changes, chunk size estimate, file playback. Runs in real time (about 45 s).
@@ -151,6 +234,77 @@ cc_test(
     # Timing-sensitive: keep other tests from running alongside
     tags = ["exclusive"],
     deps = [":streamer_pacing_lib"],
+)
+
+# StreamController state machine test: Connect, stop and hand over to macOS while a session is still closing, on A2DPSource
+# objects that never start (no Bluetooth). bazel test //tools/codectest:stream_controller
+objc_library(
+    name = "stream_controller_lib",
+    testonly = True,
+    srcs = ["stream_controller.m"],
+    linkopts = ["-ObjC"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "stream_controller",
+    size = "small",
+    deps = [":stream_controller_lib"],
+)
+
+# AVRCP frame test: AvrcpController on one end of a socketpair, the test playing the headphones on the other → button presses
+# (PASS THROUGH), the headphones' vendor-dependent commands and notifications, the volume subscription, stream framing.
+# No Bluetooth involved; takes about 2 s. bazel test //tools/codectest:avrcp_frames or bazel run //tools/codectest:avrcp_frames;
+# exit code is 0 when everything passes
+objc_library(
+    name = "avrcp_frames_lib",
+    testonly = True,
+    srcs = ["avrcp_frames.m"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "avrcp_frames",
+    size = "small",
+    deps = [":avrcp_frames_lib"],
+)
+
+# AVDTP signaling test: cutting signals out of one read, telling responses from the peer's commands, the AVDTP version from SDP
+# records, and capability discovery of an A2DPSource against a scripted peer on a socketpair (GitHub issue #19: the Ruark MR1
+# refuses GET_ALL_CAPABILITIES with signal ID 0). No Bluetooth. bazel test //tools/codectest:avdtp_signaling
+objc_library(
+    name = "avdtp_signaling_lib",
+    testonly = True,
+    srcs = ["avdtp_signaling.m"],
+    linkopts = ["-ObjC"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "avdtp_signaling",
+    size = "small",
+    deps = [":avdtp_signaling_lib"],
+)
+
+# RFCOMM result 913 recovery test: Engine/SDPLookup (request bytes, attribute parser on valid, truncated, damaged and random
+# answers, the client against a fake SDP server on a socketpair: continuation state in 2 and 3 parts as Focal Bathys answers,
+# 128-bit UUIDs, errors, limits, time limit, closing), HeadsetCommandRunner's one SDP query and one retry on result 913 for a
+# channel found by service, HeadsetCommandSender keeping one RFCOMM channel for several batches and closing it gracefully
+# before StreamController starts a session or completes a stop, and controls ready without onConnect reads during a call.
+# No Bluetooth involved; takes about 5 s. bazel test //tools/codectest:sdp_refresh or bazel run //tools/codectest:sdp_refresh;
+# exit code is 0 when everything passes. -ObjC keeps the codec classes A2DPSource registers in +load
+objc_library(
+    name = "sdp_refresh_lib",
+    testonly = True,
+    srcs = ["sdp_refresh.m"],
+    linkopts = ["-ObjC"],
+    deps = ["//Engine"],
+)
+
+cc_test(
+    name = "sdp_refresh",
+    size = "small",
+    deps = [":sdp_refresh_lib"],
 )
 
 # aptX Adaptive offline test: configuration bytes (R1 for the Px7 S2e, R2 when picked), RTP header, packet sizes and timestamps

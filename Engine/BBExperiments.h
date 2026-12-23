@@ -13,7 +13,6 @@ NS_ASSUME_NONNULL_BEGIN
 extern NSString *const BBExperimentsVisibleKey;
 
 extern NSString *const BBExperimentSlowABRKey;
-extern NSString *const BBExperimentInheritACLPriorityKey;
 extern NSString *const BBExperimentShortPacketsKey;
 
 // Posted after a switch changed, by whatever way within this process (the app's toggles, a setter, resetAll), on the thread
@@ -31,13 +30,6 @@ extern NSString *const BBExperimentChangedKey;
 // Cap SBC and aptX packets to 2-DH3 (363 B) while a Bluetooth LE pointer shares the radio (Coexistence.h A2DPEffectiveMTU).
 // On by default; a change applies to the current stream in place
 @property (nonatomic) BOOL shortPackets;
-
-// While connecting
-// Before taking the link over from macOS, play silence through macOS's own A2DP output and force the disconnect while it is
-// still playing: bluetoothd raises the link's priority in the controller when its stream starts and only lowers it after a
-// regular suspend, so the link would be handed over still raised (NativeWarmup, GitHub issue #18). Off by default; a change
-// reconnects the headphones, since the priority lives as long as the link
-@property (nonatomic) BOOL inheritACLPriority;
 
 // Test harness, set from the command line or with `defaults write` only
 // Suspend this many seconds after START (0 = off) and resume testResumeAfterSeconds later, once per session, so a run does

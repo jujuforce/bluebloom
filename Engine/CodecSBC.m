@@ -147,6 +147,10 @@ static __weak SBCEncoder *gCurrentEncoder;
     [_adapter braceFor:seconds];
 }
 
+- (void)restartAdaptiveBitrate {
+    [_adapter restartProbing];
+}
+
 // Applies in place when only the adaptive switch changed (other parameter changes need reconfiguration)
 - (BOOL)applyConfiguration:(CodecConfiguration *)configuration {
     NSDictionary *p = configuration.parameters;
@@ -224,7 +228,6 @@ static __weak SBCEncoder *gCurrentEncoder;
 
 - (CodecID)identifier { return CodecIDSBC; }
 - (NSString *)displayName { return @"SBC"; }
-- (NSString *)vendorName { return @"Bluetooth SIG"; }
 - (NSInteger)rank { return 60; }
 - (NSArray<NSNumber *> *)badgeColors { return @[@0x8C8C8C, @0x6B6B6B]; }
 - (NSString *)credit { return @"Broadcom Corporation, Android Open Source Project · Apache License 2.0"; }

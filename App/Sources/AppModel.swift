@@ -12,6 +12,8 @@ import Observation
 final class AppModel {
     let settings = AppSettings()
     let devices = DeviceStore()
+    let plugins = PluginStore()
+    let studioDocument = PluginStudioDocument()
 
     private(set) var status: LinkStatus = .stopped
     private(set) var sampleRate: Double = 0
@@ -44,7 +46,7 @@ final class AppModel {
     private(set) var effectiveMTU: UInt16 = 0
     // Outgoing MTU of the media channel itself, before any cap
     private(set) var channelMTU: UInt16 = 0
-    // How the current (or last) session got the headphones' link, and the ACL priority warmup (BBExperiments inheritACLPriority)
+    // How the current (or last) session got the headphones' link, and the ACL priority warmup (settings.inheritACLPriority)
     private(set) var takeover = SourceTakeover()
     // Bluetooth controller chip, such as "Apple N1" or "BCM_4387", for diagnostics; read once in the background
     private(set) var bluetoothChipset = "unknown"
@@ -77,7 +79,14 @@ final class AppModel {
     // Opens the first-run notice window (provided by AppDelegate)
     @ObservationIgnored var openWelcome: () -> Void = {}
 
-    static var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?" }
+    // "1.2.0", or "1.2.0-alpha.1" for a pre-release: CFBundleShortVersionString only takes numbers, so the label is in
+    // BBVersionSuffix. The update check compares this string
+    static var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let suffix = info?["BBVersionSuffix"] as? String ?? ""
+        return suffix.isEmpty ? version : "\(version)-\(suffix)"
+    }
     static var appBuild: String { Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?" }
     // Commit the build came from (BBSourceCommit, stamped by Bazel; "-dirty" for uncommitted changes)
     static var sourceCommit: String { Bundle.main.infoDictionary?["BBSourceCommit"] as? String ?? "unknown" }
@@ -167,7 +176,23 @@ final class AppModel {
     @ObservationIgnored private var recentLongBlocks: [Date] = []
     @ObservationIgnored private var lastDropoutLog = Date.distantPast
     @ObservationIgnored private var stopping = false
+    // prepareForQuit was called: nothing starts, connects or is handed over anymore
+    @ObservationIgnored private var quitting = false
+    // Nothing may connect the headphones or hand them over now: Blue Bloom is quitting, or its driver is being installed or
+    // removed (a session started then would undo the stop they wait for)
+    private var closingDown: Bool { quitting || installingDriver || uninstalling }
     @ObservationIgnored private var startAfterStop = false
+    // Calls (2026-12-10, reworked after the reviews of PR #17, 2026-12-14 and 2026-12-21): the headphones were handed to macOS
+    // because another program records from a microphone. Observed: the menu shows it
+    private var callHandover: CallHandover?
+    @ObservationIgnored private let microphoneWatcher = MicrophoneWatcher()
+    // After a call: play again once the stream is back, only if the player was paused for the call, and only until then
+    @ObservationIgnored private var resumeAfterCallUntil: Date?
+    // The user took the headphones back while the call still runs: no new handover until the microphone is unused
+    @ObservationIgnored private var keepDuringThisCall = false
+    // When the headphones last paused sound that was playing (their button, or on their own as a call rings)
+    @ObservationIgnored private var lastHeadphonesPause = Date.distantPast
+    @ObservationIgnored private var callCheck: DispatchWorkItem?
     @ObservationIgnored private var connectAfterStop = false
     @ObservationIgnored private var streamSecondsAccumulator = 0
     @ObservationIgnored private var currentSessionStreamSeconds = 0
@@ -178,12 +203,51 @@ final class AppModel {
     private var autoConnect: Bool { BBExperiments.shared.autoConnect }
 
     init() {
+        studioDocument.installedPluginsProvider = { [weak self] in self?.plugins.plugins ?? [] }
+        studioDocument.existingPluginIDsProvider = { [weak self] in self?.plugins.allStoredIDs ?? [] }
+        studioDocument.ownCommandsProvider = { [weak self] in
+            guard let self, let addr = self.settings.activeDevice else { return [] }
+            return self.devices.record(addr).ownCommands
+        }
         if Snapshot.isActive { return }
         LogFile.start()
         BBLogMessage("Blue Bloom \(Self.versionDescription) started on macOS \(Self.osVersion) (\(Self.osBuild)), \(Self.macModel)")
+        MediaKeys.noteLaunch()
+        // Batches for headphones on macOS (controls read on connecting, a slider dragged) share one RFCOMM channel for a moment
+        // instead of opening and closing it each time (each close moves the Bathys' Serial Port record to another channel)
+        HeadsetCommandSender.linkIdleSeconds = HeadsetCommandSenderIdleSeconds
+        microphoneWatcher.changeHandler = { [weak self] inUse in self?.microphoneChanged(inUse) }
+        if settings.handOverForCalls { microphoneWatcher.start() }
         // The driver publishes the virtual device only while Blue Bloom runs (GitHub issue #3); it appears shortly after the first
         // beat, and refreshSystemState starts the controller then
         VirtualDeviceKeepAlive.start()
+        // Headphones that are left to macOS and connect later: nothing else says so, the status stays "system" throughout
+        devices.onConnected = { [weak self] address in
+            guard let self, self.status == .system, address == self.settings.activeDevice else { return }
+            self.runSystemConnected(address)
+        }
+        // And when they disconnect from macOS, their controls are not usable until they connect again
+        devices.onDisconnected = { [weak self] address in
+            guard let self, self.status == .system, address == self.settings.activeDevice else { return }
+            BBLogMessage("Headphones left to macOS disconnected: controls unavailable until they connect again")
+            self.controller?.systemLinkLost()
+            self.refreshControlLink()
+        }
+        // Close any open RFCOMM command channel before macOS sleeps and drops the ACL, so headsets whose firmware leaks an
+        // open SPP slot on forced ACL teardown (e.g. Focal Bathys GAIA) release it cleanly first
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.controller?.closeCommandLink()
+                // Also the channels kept for headphones on macOS, of any pair
+                HeadsetCommandSender.closeAllConnections(completion: nil)
+            }
+        }
+        // The commands for waking run a little after it, once Bluetooth links are back
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                MainActor.assumeIsolated { self?.runTrigger(.wake) }
+            }
+        }
         refreshSystemState()
         applySampleRateMode()
         ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -229,9 +293,11 @@ final class AppModel {
 
     var activeRecord: DeviceRecord? { settings.activeDevice.map(devices.record) }
 
-    var isStreaming: Bool { status == .streaming }
+    // Both say what Blue Bloom does with the headphones. Handed over for a call it does nothing with them anymore, although the
+    // session still reports its last status while it closes (up to 12 s)
+    var isStreaming: Bool { status == .streaming && callHandover == nil }
 
-    var isConnected: Bool { status == .streaming || status == .idle }
+    var isConnected: Bool { (status == .streaming || status == .idle) && callHandover == nil }
 
     // Battery: for the current headphones the value received by Blue Bloom's HFP gateway wins, otherwise the one recorded by the system (bluetoothd), matching Control Center
     func battery(for device: BluetoothDevice) -> BatteryLevels? {
@@ -319,11 +385,15 @@ final class AppModel {
         codecSettingsChanged()
     }
 
-    // Codecs available on the current device (implemented here and supported by the headphones), in priority order
+    // Codecs available on the current device (implemented here and supported by the headphones at a sample rate we can
+    // stream), in priority order
     var availableCodecs: [CodecID] {
         guard let record = activeRecord else { return [] }
-        let supported = Set(record.codecs.compactMap(\.codec))
-        return settings.codecPriority.filter(supported.contains)
+        return availableCodecs(for: record)
+    }
+
+    func availableCodecs(for record: DeviceRecord) -> [CodecID] {
+        settings.codecPriority.filter(record.availableCodecIDs.contains)
     }
 
     // MARK: Controller
@@ -333,6 +403,15 @@ final class AppModel {
     func startController(connect: Bool = false) {
         // Demo/snapshot mode never touches real Bluetooth
         guard !Snapshot.isActive else { return }
+        guard !closingDown else {
+            BBLogMessage("Not enabling now: \(quitting ? "quitting" : "the audio device is being installed or removed")")
+            return
+        }
+        // Calls: while a call has the headphones, nothing takes them back (endCallHandover does, after the call or for the user)
+        if callHandover != nil {
+            BBLogMessage("Call in progress: leaving the headphones to macOS for now")
+            return
+        }
         if stopping {
             startAfterStop = true
             connectAfterStop = connectAfterStop || connect
@@ -343,7 +422,10 @@ final class AppModel {
         guard bluetoothReady, controller == nil, settings.enabled, let address = settings.activeDevice,
               let device = IOBluetoothDevice(addressString: address) else { return }
         guard devices.record(address).mode != .system else {
+            // Never taken over: no controller reports this, so the commands for headphones that stay on macOS start here
+            let previous = status
             status = .system
+            if previous != .system { runSystemConnected(address) }
             return
         }
         guard virtualDeviceReady else {
@@ -354,8 +436,18 @@ final class AppModel {
         controller.optionsProvider = { [weak self] in
             MainActor.assumeIsolated { self?.codecOptions(for: address) ?? CodecOptions() }
         }
+        controller.commandPlanProvider = { [weak self] in
+            MainActor.assumeIsolated { self?.commandPlan(for: address) }
+        }
+        controller.commandOutcomeHandler = { [weak self] identifier, outcome in
+            MainActor.assumeIsolated { self?.commandOutcomes[address, default: [:]][identifier] = outcome }
+        }
+        controller.controlChannel.controls = headsetControls(for: address)
+        attachControls(of: controller, address: address)
         controller.desiredSampleRate = desiredSampleRate
         controller.idleSuspendSeconds = settings.idleSuspendSeconds
+        // Set before start, so it reconnects nothing
+        controller.inheritACLPriority = settings.inheritACLPriority
         controller.capabilitiesHandler = { [weak self] codecs in
             MainActor.assumeIsolated { self?.capabilitiesFound(codecs, address: address) ?? true }
         }
@@ -374,8 +466,20 @@ final class AppModel {
                 if self?.settings.volumeSync == true || volume < 0 { self?.volumeSync.remoteVolumeChanged(volume) }
             }
         }
-        controller.remoteOperationHandler = { [weak self] operation in
-            MainActor.assumeIsolated { MediaKeys.handle(operation, volume: self?.volumeSync) }
+        controller.remoteOperationHandler = { [weak self] operation, soundPlaying in
+            MainActor.assumeIsolated {
+                // Calls: a press that arrives while the headphones are handed over goes nowhere. The XM5 sends PLAY as the
+                // closing session's stream closes (observed 2026-12-21), which would start the music again into the call
+                if self?.callHandover != nil {
+                    BBLogMessage(String(format: "Headphone button 0x%02X ignored: the headphones are being handed to macOS for a call", operation))
+                    return
+                }
+                MediaKeys.handle(operation, soundPlaying: soundPlaying, asKeys: { self?.settings.buttonsAsMediaKeys == true }, volume: self?.volumeSync)
+                // Calls: the XM5 sends PAUSE on its own when a call rings, before the call app starts the microphone (observed
+                // 2026-12-21); a pause of playing sound just before the handover counts as one for the call (handOverForCall)
+                let pause = Int(operation) == Int(AvrcpOperation.pause.rawValue) || Int(operation) == Int(AvrcpOperation.stop.rawValue)
+                if pause, soundPlaying { self?.lastHeadphonesPause = Date() }
+            }
         }
         volumeSync.sendVolumeHandler = { [weak self, weak controller] volume in
             MainActor.assumeIsolated {
@@ -390,7 +494,7 @@ final class AppModel {
 
     // Stopping is asynchronous (closes the stream and releases the headphones; 5–10 s when handing back to macOS): a start requested while stopping waits until the stop finishes;
     // the callback only clears the controller it stopped, so a controller created during the stop isn't dropped
-    func stopController(then next: (() -> Void)? = nil) {
+    func stopController(after commands: [HeadsetCommand] = [], then next: (() -> Void)? = nil) {
         guard let controller else {
             next?()
             return
@@ -398,11 +502,12 @@ final class AppModel {
         BBLogMessage("Disabling")
         stopping = true
         resetCoexistenceStutter(blockStats: true)
-        controller.stop { [weak self] in
+        controller.stop(after: commands) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.controller === controller {
                     self.controller = nil
+                    self.detachControls()
                     self.remoteControlBlocked = false
                     self.volumeSync.remoteVolumeChanged(-1)
                     self.statusChanged(.stopped, rate: 0, battery: -1)
@@ -438,7 +543,7 @@ final class AppModel {
         case .always: return true
         case .system: return false
         case .automatic:
-            let supported = Set(codecs.filter { !$0.sampleRates.isEmpty }.compactMap(\.codec)).subtracting(settings.disabledCodecs)
+            let supported = record.availableCodecIDs.subtracting(settings.disabledCodecs)
             if let preferred = record.preferredCodec, supported.contains(preferred) { return true }
             // Each codec declares whether it is clearly better than macOS's built-in AAC (A2DPCodec isPremium)
             if supported.contains(where: { A2DPCodec.codec(id: $0)?.isPremium == true }) { return true }
@@ -454,7 +559,31 @@ final class AppModel {
         self.status = status
         // Leaving streaming (idle suspend, reconnecting, stopped): a new stream starts without the old stutter
         if previous == .streaming, status != .streaming { resetCoexistenceStutter() }
+        let connected = status == .streaming || status == .idle
+        // Calls: back from a call with the stream open (output switched to Blue Bloom just below): play again, if the player was
+        // paused for the call and taking the headphones back did not take too long (they were off, out of range)
+        if let until = resumeAfterCallUntil, callHandover == nil, connected {
+            resumeAfterCallUntil = nil
+            if Date() < until {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    MainActor.assumeIsolated { self?.resumeAfterCall() }
+                }
+            } else {
+                BBLogMessage("Call: the headphones came back too late to resume playback")
+            }
+        }
+        // Calls: the session that handed the headphones over has ended, the old link is gone and macOS was asked to connect them
+        if status == .system { sessionHandedOver() }
+        // Calls: the stream came up while another program already records (a call that started while connecting)
+        if connected, previous != .streaming, previous != .idle, callHandover == nil, microphoneWatcher.inUse {
+            microphoneChanged(true)
+        }
+        // The headphones turned out to be on macOS and stay there: their commands for that
+        if status == .system, previous != .system, let address = settings.activeDevice { runSystemConnected(address) }
+        // No longer left to macOS (a new session, stopped): the controls are not on macOS's connection any more
+        if previous == .system, status != .system { controller?.systemLinkLost() }
         sampleRate = rate
+        refreshControlLink()
         // -1 when the engine has no battery level (HFP not held by Blue Bloom, session reconnecting); the UI then uses the one recorded by the system
         self.battery = battery
         refreshSessionInfo()
@@ -494,11 +623,16 @@ final class AppModel {
 
     // Connect / Retry: the user asks to connect the current headphones now
     func connectNow() {
-        if let controller { controller.connectNow() } else { startController(connect: true) }
+        endCallHandover(reason: "Connect chosen")
+        // While stopping, startController notes it and connects once the stop finished
+        if let controller, !stopping, !closingDown { controller.connectNow() } else { startController(connect: true) }
     }
 
-    // Nothing is connecting: offer to connect (after a failed attempt, to retry)
-    var canConnect: Bool { [.standby, .waitingHeadset, .busy, .failed].contains(status) }
+    // Nothing is connecting: offer to connect (after a failed attempt, to retry; during a call handover, to take them back)
+    var canConnect: Bool { [.standby, .waitingHeadset, .busy, .failed].contains(status) || callHandover != nil }
+
+    // The headphones are macOS's for a call (shown in the menu)
+    var inCallHandover: Bool { callHandover != nil }
 
     // Every second: bitrate graph, session info, system state
     private func tick() {
@@ -526,6 +660,7 @@ final class AppModel {
         bitrateHistory.append(liveKbps)
         if bitrateHistory.count > Self.historyLength { bitrateHistory.removeFirst(bitrateHistory.count - Self.historyLength) }
         refreshSessionInfo()
+        refreshControlLink()
         trackStreamingUsage()
         refreshSystemState()
         updateOutputRouting()
@@ -685,6 +820,13 @@ final class AppModel {
     // when disconnected for more than 3 s (headphones off, out of range) or handed to macOS, restore the previous output so there is still sound
     private func updateOutputRouting(previous: LinkStatus? = nil) {
         guard settings.autoSwitchOutput else { return }
+        // Calls: the headphones are macOS's for the call and their devices become the defaults; restoring the output 3 s after
+        // the session ended would send sound to the speakers in the middle of the handover (review of PR #17). The defaults
+        // from before the call are put back when it ends (endCallHandover)
+        if callHandover != nil {
+            linkDownSince = nil
+            return
+        }
         let connected = status == .streaming || status == .idle
         if connected {
             linkDownSince = nil
@@ -740,24 +882,218 @@ final class AppModel {
 
     // MARK: User actions
 
+    // MARK: Calls (2026-12-10; reworked after the review of PR #17, 2026-12-14)
+
+    // "Use the headphones for calls" turned on or off. The microphone is watched only while it is on; turned off during a
+    // handover, the headphones are taken back now
+    func setHandOverForCalls(_ enabled: Bool) {
+        settings.handOverForCalls = enabled
+        if enabled {
+            microphoneWatcher.start()
+            return
+        }
+        microphoneWatcher.stop()
+        callCheck?.cancel()
+        callCheck = nil
+        endCallHandover(reason: "the setting was turned off", connect: true)
+        keepDuringThisCall = false
+    }
+
+    // Another program started or stopped recording. Started (still after 0.5 s) while Blue Bloom holds the headphones: hand them
+    // to macOS, so the call gets their microphone and the call channel (HFP). Stopped for 5 s after that: take them back. The
+    // delays keep a short use (a sound check, one dictated word) or a gap in the call from switching
+    func microphoneChanged(_ inUse: Bool) {
+        if inUse {
+            let apps = microphoneWatcher.inputApps
+            BBLogMessage("Microphone in use\(apps.isEmpty ? "" : " by \(apps.joined(separator: ", "))")")
+        } else {
+            BBLogMessage("Microphone no longer in use")
+            keepDuringThisCall = false
+        }
+        callCheck?.cancel()
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, self.microphoneWatcher.inUse == inUse else { return }
+            if inUse {
+                self.handOverForCall()
+            } else {
+                self.endCallHandover(reason: "microphone unused for 5 s", connect: true, resume: true)
+            }
+        }
+        callCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + (inUse ? 0.5 : 5), execute: check)
+    }
+
+    private func handOverForCall() {
+        guard settings.handOverForCalls, settings.enabled, callHandover == nil, !keepDuringThisCall, !stopping, !closingDown,
+              let controller, status == .streaming || status == .idle, let address = settings.activeDevice else { return }
+        guard controller.offersHandsfree || Self.offersHandsfree(address) else {
+            BBLogMessage("Call: the headphones do not offer the hands-free profile (HFP), so macOS could not use their microphone either; keeping them")
+            return
+        }
+        // The default devices from before the call, put back after it: macOS or the call app may move them to the headphones
+        let handover = CallHandover(address: address,
+                                    previousInputUID: AudioOutput.defaultInput.flatMap(AudioOutput.uid(of:)),
+                                    previousOutputUID: AudioOutput.defaultOutput.flatMap(AudioOutput.uid(of:)))
+        callHandover = handover
+        BBLogMessage("Call: handing the headphones to macOS while the microphone is in use")
+        // Pause first, as when Blue Bloom is turned off: otherwise the music goes on and mixes into the call once the headphones
+        // are macOS's. Resumed after the call (approved 2026-12-21): a pause Blue Bloom sent here, or one the headphones sent
+        // while sound played in the 5 s before (the XM5 pauses on its own when the call rings), either only if the sound did
+        // stop: a ringing call app keeps playing, and then nothing of the user's is known to be paused
+        let pausedByHeadphones = Date().timeIntervalSince(lastHeadphonesPause) < 5
+        lastHeadphonesPause = .distantPast
+        pausePlaybackReporting { [weak self] paused, silent in
+            // Over already (Connect chosen, turned off, quitting): a pause just sent stays one
+            guard let self, self.callHandover?.id == handover.id else { return }
+            // The session drops the link and asks bluetoothd for an ordinary connection, which brings up A2DP, HFP and AVRCP
+            // for macOS (A2DPSource's hand-back path); the controller then waits in LinkStatusSystem until taken back
+            guard self.controller === controller, !self.stopping,
+                  controller.handToSystem(withReason: "a call needs the headphones' microphone") else {
+                BBLogMessage("Call: no session holds the headphones right now, keeping them")
+                self.callHandover = nil
+                if paused, !self.stopping { MediaKeys.resumeAfterCall() }
+                return
+            }
+            self.callHandover?.sessionEnding = true
+            self.callHandover?.resumeMusic = paused || (pausedByHeadphones && silent)
+            if pausedByHeadphones, !paused, silent { BBLogMessage("Call: the headphones paused the music just before the call, resumed after it") }
+        }
+    }
+
+    // Play again what was paused for a call, if the headphones are Blue Bloom's and no (other) call runs
+    private func resumeAfterCall() {
+        guard isConnected, !microphoneWatcher.inUse, settings.enabled, !stopping, !closingDown else {
+            BBLogMessage("Call: not resuming playback, the headphones are not connected or a microphone is in use again")
+            return
+        }
+        MediaKeys.resumeAfterCall()
+    }
+
+    // Whether the headphones offer the hands-free profile (0x111E) in the service records macOS keeps for them; the controller
+    // knows better while it has a session (this cache can be empty right after launch)
+    private static func offersHandsfree(_ address: String) -> Bool {
+        guard let device = IOBluetoothDevice(addressString: address) else { return false }
+        return device.getServiceRecord(for: IOBluetoothSDPUUID(uuid16: BluetoothSDPUUID16(0x111E))) != nil
+    }
+
+    // The controller reports LinkStatusSystem: if that is the handover's session, start waiting for macOS's audio devices. Not
+    // earlier: while the session closes, devices of the old link could still be there, and closing takes much of the time
+    private func sessionHandedOver() {
+        guard let handover = callHandover, handover.sessionEnding else { return }
+        callHandover?.sessionEnding = false
+        waitForHeadphonesAudio(handover, wait: HeadphonesAudioWait())
+    }
+
+    // Every 0.25 s for up to 20 s: once macOS publishes the headphones' devices, make them the default output and input, so a
+    // call app that follows the system setting moves to the headphones
+    private func waitForHeadphonesAudio(_ handover: CallHandover, wait: HeadphonesAudioWait) {
+        guard callHandover?.id == handover.id else { return }
+        var wait = wait
+        let step = wait.step(device: { AudioOutput.headphonesDevice(address: handover.address, input: $0) },
+                             setDefault: { $1 ? AudioOutput.setDefaultInput($0) : AudioOutput.setDefaultOutput($0) })
+        switch step {
+        case .again:
+            DispatchQueue.main.asyncAfter(deadline: .now() + HeadphonesAudioWait.interval) { [weak self, wait] in
+                MainActor.assumeIsolated { self?.waitForHeadphonesAudio(handover, wait: wait) }
+            }
+        case .done:
+            BBLogMessage("Call: the headphones are the default output and input, \(wait.seconds) s after macOS got them")
+        case .timedOut:
+            BBLogMessage("Call: macOS did not publish all of the headphones' audio within \(wait.seconds) s (output \(wait.outputSet ? "set" : "missing"), input \(wait.inputSet ? "set" : "missing"))")
+            // Blue Bloom's device is still the default and nobody reads it: the call would be silent to its end
+            callHandover?.fallbackOutputUID = AudioOutput.leaveBlueBloom(preferring: handover.previousOutputUID)
+        }
+    }
+
+    // A call handover ends: after the call, or because the user acted (connect, headphones chosen, mode changed, the setting
+    // turned off, Blue Bloom turned off or on). Nothing when there is none.
+    // restoreDefaults: put back the default input and output from before the call, while they still exist; otherwise the next
+    // session's hands-free guard would only find the headphones' devices and fall back to the built-in ones.
+    // connect: take the headphones back now (callers that connect or restart on their own leave it false).
+    // resume: after the call, play again if Blue Bloom paused the player for it, for 30 s at most; a take-back that only
+    // succeeds later (headphones off, out of range) does not start the music out of the blue
+    private func endCallHandover(reason: String, restoreDefaults: Bool = true, connect: Bool = false, resume: Bool = false) {
+        guard let handover = callHandover else { return }
+        callHandover = nil
+        callCheck?.cancel()
+        callCheck = nil
+        // Taken back by hand while the call still runs: don't hand them over again for this call
+        keepDuringThisCall = microphoneWatcher.inUse
+        BBLogMessage("Call handover over (\(reason))\(connect ? ", taking the headphones back" : "")")
+        if restoreDefaults {
+            restoreDefault(uid: handover.previousInputUID, input: true, after: handover)
+            restoreDefault(uid: handover.previousOutputUID, input: false, after: handover)
+        }
+        resumeAfterCallUntil = resume && handover.resumeMusic ? Date().addingTimeInterval(30) : nil
+        guard connect, settings.enabled, !stopping, !closingDown else { return }
+        if let controller { controller.connectNow() } else { startController(connect: true) }
+    }
+
+    // Only while the default is still where the call left it: one the user chose during the call stays
+    private func restoreDefault(uid: String?, input: Bool, after handover: CallHandover) {
+        guard let uid, let device = AudioOutput.device(uid: uid) else { return }
+        let current = input ? AudioOutput.defaultInput : AudioOutput.defaultOutput
+        guard current != device else { return }
+        guard AudioOutput.isLeftFromCall(defaultUID: current.flatMap(AudioOutput.uid(of:)), address: handover.address, input: input,
+                                         fallbackUID: handover.fallbackOutputUID) else {
+            BBLogMessage("Call: default \(input ? "input" : "output") changed during the call, leaving it")
+            return
+        }
+        let ok = input ? AudioOutput.setDefaultInput(device) : AudioOutput.setDefaultOutput(device)
+        BBLogMessage("Call: default \(input ? "input" : "output") back to \(AudioOutput.name(of: device) ?? uid)\(ok ? "" : " failed")")
+    }
+
+    // Blue Bloom is quitting, or its driver is being installed or removed: a call handover, or one about to start, ends here.
+    // The headphones and the default devices stay with macOS and the call. Before stopController, which waits for the session
+    private func abandonCallHandover(reason: String) {
+        callCheck?.cancel()
+        callCheck = nil
+        endCallHandover(reason: reason, restoreDefaults: false)
+        resumeAfterCallUntil = nil
+    }
+
+    // pausePlayback, saying whether that paused what played and whether the Blue Bloom device is silent now (false when Blue
+    // Bloom is not the output: not known, nothing of its is to be played again)
+    private func pausePlaybackReporting(then next: @escaping (_ paused: Bool, _ silent: Bool) -> Void) {
+        guard AudioOutput.isBlueBloomDefault else {
+            next(false, false)
+            return
+        }
+        VirtualDeviceKeepAlive.pausePlaybackReporting(then: next)
+    }
+
     func setEnabled(_ enabled: Bool) {
+        // Turned off or on by hand: a call handover in progress no longer applies; turned off, the headphones stay with macOS
+        // and the call keeps its devices
+        endCallHandover(reason: enabled ? "Blue Bloom turned on" : "Blue Bloom turned off", restoreDefaults: false)
+        resumeAfterCallUntil = nil
         settings.enabled = enabled
         if enabled {
             startController()
+            runTrigger(.appEnabled)
             return
         }
         // Pause before closing the stream, so the song stops where it was heard in the headphones
         pausePlayback { [weak self] in
             guard let self, !self.settings.enabled else { return }
-            self.stopController { [weak self] in self?.restoreOutput(evenIfChosenByUser: true) }
+            self.leave(.appDisabling) { [weak self] in self?.restoreOutput(evenIfChosenByUser: true) }
         }
     }
 
     func activate(_ device: BluetoothDevice) {
+        // During a call handover, choosing headphones takes over again: the current ones are connected below, others restart
+        let inCall = callHandover != nil
+        endCallHandover(reason: "headphones chosen")
         // Choosing the current headphones again connects them, if nothing is connecting yet
         if device.address == settings.activeDevice, controller != nil {
-            if canConnect { connectNow() }
+            if canConnect || inCall { connectNow() }
             return
+        }
+        // The controller of the headphones before stops in the background (seconds when handing them back to macOS): their
+        // controls go at once, so nothing shown or touched meanwhile is theirs (control keys do not name the headphones)
+        if device.address != settings.activeDevice {
+            if status == .system { controller?.systemLinkLost() }
+            detachControls()
         }
         settings.activeDevice = device.address
         if devices.record(device.address).mode == .system { devices.setMode(.automatic, for: device.address) }
@@ -767,14 +1103,500 @@ final class AppModel {
 
     func setMode(_ mode: DeviceMode, for address: String) {
         devices.setMode(mode, for: address)
-        if address == settings.activeDevice { restartController() }
+        guard address == settings.activeDevice else { return }
+        endCallHandover(reason: "mode changed")
+        restartController()
     }
 
     // Preferred codec: while streaming, don't disconnect the headphones; close the stream and reconfigure with the new codec
     func setPreferredCodec(_ codec: CodecID?, for address: String) {
         devices.setPreferredCodec(codec, for: address)
         guard address == settings.activeDevice else { return }
-        if status == .system { restartController() } else { controller?.updateOptions(codecOptions(for: address)) }
+        // During a call handover the next session reads the options when it takes the headphones back
+        if status == .system { if callHandover == nil { restartController() } } else { controller?.updateOptions(codecOptions(for: address)) }
+    }
+
+    // MARK: Headset commands and plugins
+
+    // Every command that runs for these headphones, in the order they run: the user's own, then those of the plugins
+    // switched on for them, plugin by plugin in the order of the plugin list
+    func headsetCommands(for address: String) -> [HeadsetCommand] {
+        resolvedCommands(for: address).run
+    }
+
+    // The commands of plugins switched on for these headphones that are left out, and why (for diagnostics)
+    func droppedCommands(for address: String) -> [(command: HeadsetCommand, reason: String)] {
+        resolvedCommands(for: address).dropped
+    }
+
+    // Which of them run and which are left out is decided by the engine (HeadsetCommandSelection)
+    private func resolvedCommands(for address: String) -> (run: [HeadsetCommand], dropped: [(command: HeadsetCommand, reason: String)]) {
+        let record = devices.record(address)
+        let selection = HeadsetCommandSelection(ownCommands: record.ownCommands,
+                                                plugins: plugins.plugins.filter { record.plugins.contains($0.identifier) })
+        // An automatic command the user switched off for these headphones is left out like one another plugin wins over;
+        // buttons stay (each is something the user chooses to press)
+        let off = Set(record.disabledCommands)
+        let run = selection.commands.filter { $0.trigger == .button || !off.contains($0.identifier) }
+        let switchedOff = selection.commands.filter { $0.trigger != .button && off.contains($0.identifier) }
+            .map { ($0, "switched off for these headphones") }
+        return (run, selection.dropped.map { ($0, selection.reasons[$0.identifier] ?? "") } + switchedOff)
+    }
+
+    // The controls (format 3 plugins) of the plugins switched on for these headphones, plugin by plugin in the order of the
+    // plugin list; a control whose key (provides) an earlier plugin already sets is left out, as commands are
+    func headsetControls(for address: String) -> [HeadsetControl] {
+        let record = devices.record(address)
+        var owners: [String: String] = [:]
+        var controls: [HeadsetControl] = []
+        for plugin in plugins.plugins where record.plugins.contains(plugin.identifier) {
+            for control in plugin.controls where control.provides.isEmpty || owners[control.provides] == nil {
+                controls.append(control)
+            }
+            for key in plugin.commands.map(\.provides) + plugin.controls.map(\.provides) where !key.isEmpty && owners[key] == nil {
+                owners[key] = plugin.identifier
+            }
+        }
+        return controls
+    }
+
+    // The controller's controls follow the plugins switched on for its headphones
+    private func refreshControls() {
+        guard let controller = activeController, let address = settings.activeDevice else { return }
+        let channel = controller.controlChannel
+        channel.controls = headsetControls(for: address)
+        // A control that left (its plugin switched off) is given its stored value again when it comes back
+        restoredControlKeys.formIntersection(Set(channel.controls.map(\.key)))
+        restoreControlValues(on: channel, address: address)
+        controlStates = channel.states
+        controlReadFailure = channel.readFailure
+    }
+
+    // The running session's commands follow the plugins and switches too, for its later moments (StreamController)
+    private func refreshCommandPlan() {
+        activeController?.refreshCommandPlan()
+    }
+
+    // The controller of the current headphones; nil while there is none, or the one there is still stops for the headphones
+    // before (activate)
+    private var activeController: StreamController? {
+        guard let controller, let address = settings.activeDevice,
+              PluginLogEntry.addressKey(controller.device.addressString ?? "") == PluginLogEntry.addressKey(address) else { return nil }
+        return controller
+    }
+
+    // What runs while connecting, for telling whether a change needs headphones left to macOS decided on again
+    private func connectingCommands(for address: String) -> [String] {
+        headsetCommands(for: address).filter { $0.trigger == .beforeCodecSelection }
+            .map { "\($0.identifier) \($0.target) \($0.afterwards.rawValue) \($0.steps.map { "\($0.kind.rawValue) \($0.payload?.base64EncodedString() ?? $0.pattern ?? "\($0.seconds)")" })" }
+    }
+
+    // A change of what runs while connecting, for the current headphones left to macOS: decided on again right away (during a
+    // call handover, when the headphones are taken back)
+    private func reconsiderIfConnectingChanged(_ before: [String], for address: String) {
+        if connectingCommands(for: address) != before, address == settings.activeDevice, status == .system, callHandover == nil { restartController() }
+    }
+
+    private func commandPlan(for address: String) -> HeadsetCommandPlan? {
+        let commands = headsetCommands(for: address)
+        guard !commands.isEmpty else { return nil }
+        let plan = HeadsetCommandPlan()
+        plan.commands = commands
+        return plan
+    }
+
+    // The commands that get a button in the menu
+    func commandButtons(for address: String) -> [HeadsetCommand] {
+        headsetCommands(for: address).filter { $0.trigger == .button }
+    }
+
+    // Whether a plugin says it is for these headphones (by their Device ID record or their name); nil when it does not say
+    // for which it is
+    func pluginFits(_ plugin: HeadsetPlugin, device: BluetoothDevice) -> Bool? {
+        guard !plugin.matches.isEmpty else { return nil }
+        var vendor: UInt16 = 0, product: UInt16 = 0
+        var ids: (NSNumber, NSNumber)?
+        if !Snapshot.isActive, let bluetooth = IOBluetoothDevice(addressString: device.address), A2DPDeviceIDs(bluetooth, &vendor, &product) {
+            ids = (NSNumber(value: vendor), NSNumber(value: product))
+        }
+        return plugin.matchesVendorID(ids?.0, productID: ids?.1, name: device.name)
+    }
+
+    // The user's commands and plugin switches for one pair of headphones. What runs while connecting takes effect at the next
+    // connection; headphones left to macOS are decided on again right away when that part changed, like after a codec setting:
+    // it may be what makes them offer a codec worth taking over for
+    func setHeadsetCommands(_ commands: [HeadsetCommandEntry], reconnectAfterConnect: Bool, plugins enabled: [String], for address: String) {
+        let before = connectingCommands(for: address)
+        devices.setCommands(commands, reconnectAfterConnect: reconnectAfterConnect, plugins: enabled, for: address)
+        let all = headsetCommands(for: address)
+        BBLogMessage("Headset commands for \(address): \(all.count) on (\(commands.count) own, \(enabled.count) plugin(s): \(enabled.joined(separator: ", ")))")
+        refreshControls()
+        refreshCommandPlan()
+        reconsiderIfConnectingChanged(before, for: address)
+    }
+
+    // Installs a plugin file; a newer file of an installed plugin replaces it and stays switched on where it was
+    @discardableResult
+    func installPlugin(_ data: Data) -> Result<HeadsetPlugin, PluginStore.PluginError> {
+        let before = settings.activeDevice.map(connectingCommands(for:))
+        let result = plugins.install(data)
+        guard case .success = result else { return result }
+        refreshControls()
+        refreshCommandPlan()
+        if let before, let address = settings.activeDevice { reconsiderIfConnectingChanged(before, for: address) }
+        return result
+    }
+
+    // MARK: Plugin Studio Routing
+
+    // Protects unsaved edits in the single Plugin Studio window before loading another plugin or template.
+    private func confirmReplaceStudioDocumentIfDirty() -> Bool {
+        guard !Snapshot.isActive, studioDocument.isDirty else { return true }
+        studioDocument.runValidationNow()
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String(localized: "Replace unsaved changes in Plugin Studio?")
+        let title = studioDocument.displayTitle
+        alert.informativeText = String(localized: "“\(title)” has changes that haven't been installed yet.")
+        let canInstall = studioDocument.isValid && studioDocument.activeData.count <= PluginStore.maxFileBytes
+        if canInstall {
+            alert.addButton(withTitle: String(localized: "Install & Continue"))
+            alert.addButton(withTitle: String(localized: "Discard Changes"))
+            alert.addButton(withTitle: String(localized: "Cancel"))
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                guard let plugin = studioDocument.compiledPlugin else { return false }
+                let result = installPluginFromStudio(
+                    studioDocument.activeData,
+                    pluginID: plugin.identifier,
+                    enableForAddress: studioDocument.legacyMigrationAddress,
+                    clearLegacyAddress: studioDocument.clearLegacyAfterInstall ? studioDocument.legacyMigrationAddress : nil
+                )
+                switch result {
+                case .success:
+                    studioDocument.markClean()
+                    return true
+                case .failure(let error):
+                    let errAlert = NSAlert()
+                    errAlert.alertStyle = .warning
+                    errAlert.messageText = String(localized: "This plugin can't be installed")
+                    errAlert.informativeText = error.message
+                    errAlert.runModal()
+                    return false
+                }
+            case .alertSecondButtonReturn:
+                return true
+            default:
+                return false
+            }
+        } else {
+            alert.addButton(withTitle: String(localized: "Discard Changes"))
+            alert.addButton(withTitle: String(localized: "Cancel"))
+            return alert.runModal() == .alertFirstButtonReturn
+        }
+    }
+
+    @discardableResult
+    func prepareNewPluginInStudio(_ template: PluginStudioTemplate) -> Bool {
+        guard confirmReplaceStudioDocumentIfDirty() else { return false }
+        studioDocument.loadTemplate(template, deviceName: activeDevice?.name)
+        return true
+    }
+
+    @discardableResult
+    func prepareEditPluginInStudio(_ id: String, duplicate: Bool = false) -> Bool {
+        guard let data = plugins.rawData(for: id) else { return false }
+        guard confirmReplaceStudioDocumentIfDirty() else { return false }
+        studioDocument.loadInstalled(data: data, pluginID: id, duplicate: duplicate, startInJSON: false)
+        return true
+    }
+
+    @discardableResult
+    func prepareUnreadablePluginInStudio(_ id: String) -> Bool {
+        guard let data = plugins.rawData(for: id) else { return false }
+        guard confirmReplaceStudioDocumentIfDirty() else { return false }
+        studioDocument.loadInstalled(data: data, pluginID: id, duplicate: false, startInJSON: true)
+        return true
+    }
+
+    @discardableResult
+    func prepareLegacyMigrationInStudio(device: BluetoothDevice, record: DeviceRecord? = nil) -> Bool {
+        guard confirmReplaceStudioDocumentIfDirty() else { return false }
+        studioDocument.loadLegacyMigration(device: device, record: record ?? devices.record(device.address))
+        return true
+    }
+
+    @discardableResult
+    func installPluginFromStudio(_ data: Data, pluginID: String, enableForAddress: String?, clearLegacyAddress: String?) -> Result<HeadsetPlugin, PluginStore.PluginError> {
+        let result = installPlugin(data)
+        guard case .success(let installed) = result else {
+            return result
+        }
+        let installedID = installed.identifier
+        if let clearLegacyAddress {
+            devices.clearLegacyCommands(for: clearLegacyAddress)
+            refreshControls()
+            refreshCommandPlan()
+        }
+        if let address = enableForAddress {
+            setPlugin(installedID, enabled: true, for: address)
+        } else if let current = activeDevice,
+                  pluginFits(installed, device: current) == true,
+                  !devices.record(current.address).plugins.contains(installedID) {
+            setPlugin(installedID, enabled: true, for: current.address)
+        }
+        return result
+    }
+
+    // One place up or down the plugin list: which plugin wins a key it shares with another may change, and with it the
+    // commands that run and the controls shown
+    func movePlugin(_ id: String, up: Bool) {
+        let before = settings.activeDevice.map(connectingCommands(for:))
+        plugins.move(id, up: up)
+        refreshControls()
+        refreshCommandPlan()
+        if let before, let address = settings.activeDevice { reconsiderIfConnectingChanged(before, for: address) }
+    }
+
+    func movePlugins(fromOffsets source: IndexSet, toOffset destination: Int) {
+        let before = settings.activeDevice.map(connectingCommands(for:))
+        plugins.movePlugins(fromOffsets: source, toOffset: destination)
+        refreshControls()
+        refreshCommandPlan()
+        if let before, let address = settings.activeDevice { reconsiderIfConnectingChanged(before, for: address) }
+    }
+
+    // Plugin files opened from outside the app (double-clicked in Finder, dropped on the app, "Open With"): the same
+    // question as in Settings, and with it the offer to switch the plugin on for the current headphones when it is made for
+    // them and not on yet. For other headphones it is switched on in Settings, where a mismatch asks first
+    func openPluginFiles(_ urls: [URL]) {
+        for url in urls {
+            BBLogMessage("Plugin file opened: \(url.lastPathComponent)")
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            guard let data = try? Data(contentsOf: url), data.count <= PluginStore.maxFileBytes else {
+                alert.messageText = String(localized: "This plugin can't be installed")
+                alert.informativeText = String(localized: "The file can't be read or is larger than 1 MB.")
+                alert.runModal()
+                continue
+            }
+            switch PluginStore.read(data) {
+            case .failure(let error):
+                BBLogMessage("Plugin file refused: \(error.message)")
+                alert.messageText = String(localized: "This plugin can't be installed")
+                alert.informativeText = error.message
+                alert.runModal()
+            case .success(let plugin):
+                alert.messageText = String(localized: "Install “\(plugin.name)”?")
+                alert.informativeText = plugins.installDetails(plugin)
+                alert.addButton(withTitle: String(localized: "Install"))
+                alert.addButton(withTitle: String(localized: "Cancel"))
+                let current = settings.activeDevice.flatMap { address in devices.devices.first { $0.address == address } }
+                var offered: BluetoothDevice?
+                if let current, pluginFits(plugin, device: current) == true, !devices.record(current.address).plugins.contains(plugin.identifier) {
+                    offered = current
+                    alert.showsSuppressionButton = true
+                    alert.suppressionButton?.title = String(localized: "Use with “\(current.name)”")
+                    alert.suppressionButton?.state = .on
+                }
+                guard alert.runModal() == .alertFirstButtonReturn else { continue }
+                if case .success(let installed) = installPlugin(data), let offered, alert.suppressionButton?.state == .on {
+                    let record = devices.record(offered.address)
+                    setHeadsetCommands(record.commands, reconnectAfterConnect: record.reconnectAfterConnect,
+                                       plugins: record.plugins + [installed.identifier], for: offered.address)
+                }
+            }
+        }
+    }
+
+    // Removes a plugin and switches it off everywhere
+    func removePlugin(_ id: String) {
+        let before = settings.activeDevice.map(connectingCommands(for:))
+        plugins.remove(id)
+        for (address, record) in devices.records where record.plugins.contains(id) {
+            devices.setCommands(record.commands, reconnectAfterConnect: record.reconnectAfterConnect, plugins: record.plugins.filter { $0 != id }, for: address)
+        }
+        refreshControls()
+        refreshCommandPlan()
+        if let before, let address = settings.activeDevice { reconsiderIfConnectingChanged(before, for: address) }
+    }
+
+    // How each command last went, by headphones and command identifier (shown next to plugins, written to diagnostics)
+    private(set) var commandOutcomes: [String: [String: HeadsetCommandOutcome]] = [:]
+    // Command buttons in the menu, by buttonKey: those being run (each locks only its own button, other headphones and other
+    // buttons stay usable), and how the last run of each went (shown on its button for a moment)
+    private(set) var runningCommands: Set<String> = []
+    private(set) var buttonOutcomes: [String: HeadsetCommandOutcome] = [:]
+
+    static func buttonKey(_ address: String, _ identifier: String) -> String {
+        "\(PluginLogEntry.addressKey(address))|\(identifier)"
+    }
+
+    // The controls of the current headphones as the engine knows them (HeadsetControlChannel), by control key; empty while no
+    // controller runs. Whether the link to the headphones is up for them (the controls are usable)
+    private(set) var controlStates: [String: HeadsetControlState] = [:]
+    private(set) var controlLinkUp = false
+    // Most recent background automatic query failure (shown once at the top slot of the controls card)
+    private(set) var controlReadFailure: HeadsetControlError?
+    // Failures of automatic commands of the current headphones on this connection (HeadsetHealthMonitor), and the keys of
+    // those the monitor surfaced (it holds back what it showed less than 30 minutes ago)
+    private(set) var healthEvents: [HeadsetHealthEvent] = []
+    private(set) var surfacedHealthKeys: Set<String> = []
+    private(set) var retryingHealthKeys: Set<String> = []
+    // What commands and control operations did, per pair of headphones (PluginLogEntry.addressKey), oldest first, at most
+    // executionLogCapacity each
+    private(set) var executionLog: [String: [PluginLogEntry]] = [:]
+    static let executionLogCapacity = 200
+    // Action controls: those running, and how the last run went (by control key)
+    private(set) var runningActions: Set<String> = []
+    private(set) var actionResults: [String: ActionResult] = [:]
+    // Commands being run by Test Now, by identifier
+    private(set) var testingCommands: Set<String> = []
+    // The Settings window's pane (Plugins can be opened from the menu)
+    var settingsTab: SettingsTab = .general
+    // The value the user last asked of each control, for Retry after a failed write
+    @ObservationIgnored private var requestedValues: [String: Any] = [:]
+    // Controls of the current controller already given their stored value
+    @ObservationIgnored private var restoredControlKeys: Set<String> = []
+
+    typealias ActionResult = PluginActionResult
+
+    // What is known about headphones that macOS has, for the commands' conditions: the codecs they declared last time
+    private func systemState(for address: String) -> HeadsetState {
+        let state = HeadsetState()
+        state.offeredCodecs = devices.record(address).codecs.map(\.name)
+        state.throughBlueBloom = false
+        return state
+    }
+
+    // Through the controller when the headphones are its own (one RFCOMM request at a time on its link); otherwise directly,
+    // which reaches headphones connected through macOS. Headphones that are not connected answer "not run"
+    // Failures of automatic commands of the controller's headphones go to its health monitor
+    // source: what started them, for the log (nil: the command's own trigger, or a button). countsForHealth: NO for Test Now,
+    // which the user watches as it goes
+    private func run(_ commands: [HeadsetCommand], on address: String, source: PluginLogEntry.Source? = nil, countsForHealth: Bool = true,
+                     then done: (([String: HeadsetCommandOutcome]) -> Void)? = nil) {
+        let started = Date()
+        let finished: ([String: HeadsetCommandReport]) -> Void = { [weak self] reports in
+            MainActor.assumeIsolated {
+                let outcomes = reports.mapValues(\.outcome)
+                // These reports come only here (the session reports what it ran of its own accord, not these): a command that
+                // sets a control moves the control, and the failure of an automatic one counts, once
+                if let self, let controller = self.activeController, address == self.settings.activeDevice {
+                    for command in commands {
+                        guard let report = reports[command.identifier] else { continue }
+                        controller.controlChannel.apply(report, of: command)
+                        if countsForHealth { controller.healthMonitor.record(report, of: command, address: address) }
+                    }
+                }
+                // One command alone is timed; for several the time is that of the whole round
+                let duration = commands.count == 1 ? Date().timeIntervalSince(started) : nil
+                for command in commands {
+                    guard let report = reports[command.identifier] else { continue }
+                    let origin = source ?? (command.trigger == .button ? .button : .automatic(command.trigger))
+                    self?.log(report, of: command, address: address, source: origin, duration: duration, date: started)
+                }
+                self?.commandOutcomes[address, default: [:]].merge(outcomes) { $1 }
+                done?(outcomes)
+            }
+        }
+        if let controller = activeController, address == settings.activeDevice {
+            controller.send(commands, systemState: systemState(for: address), reportCompletion: finished)
+        } else {
+            HeadsetCommandSender.send(commands, toAddress: address, state: systemState(for: address), reportCompletion: finished)
+        }
+    }
+
+    func runButton(_ command: HeadsetCommand, on address: String) {
+        let key = Self.buttonKey(address, command.identifier)
+        guard !runningCommands.contains(key), !Snapshot.isActive else { return }
+        let id = command.identifier
+        runningCommands.insert(key)
+        buttonOutcomes[key] = nil
+        BBLogMessage("Command button: \(command.name)")
+        run([command], on: address, source: .button) { [weak self] outcomes in
+            guard let self else { return }
+            self.runningCommands.remove(key)
+            let outcome = outcomes[id] ?? .notRun
+            self.buttonOutcomes[key] = outcome
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                MainActor.assumeIsolated {
+                    if self?.buttonOutcomes[key] == outcome, self?.runningCommands.contains(key) == false { self?.buttonOutcomes[key] = nil }
+                }
+            }
+        }
+    }
+
+    // The commands for headphones that are on macOS and stay there. Right after Blue Bloom hands them back macOS is still
+    // connecting them, and "not run" then means "not connected yet": tried again a few times
+    private func runSystemConnected(_ address: String, attempt: Int = 0) {
+        // Controls are ready on the macOS connection too (linkReady); their commands run with those for systemConnected
+        // During a call macOS has the headphones only for the call: the controls stay usable by hand, but their onConnect reads
+        // (and the linkReady commands) are not sent mid-call; they run once Blue Bloom takes the headphones back
+        let inCall = callHandover != nil
+        if attempt == 0, status == .system, settings.activeDevice == address, !Snapshot.isActive {
+            activeController?.systemLinkReady(runningOnConnect: !inCall)
+            refreshControlLink()
+        }
+        var commands = headsetCommands(for: address).filter { $0.trigger == .systemConnected || $0.trigger == .linkReady }
+        if inCall {
+            let skipped = commands.filter { $0.trigger == .linkReady }.count
+            if skipped > 0 { BBLogMessage("systemConnected during a call: not running \(skipped) linkReady headset command(s)") }
+            commands = commands.filter { $0.trigger != .linkReady }
+        }
+        guard !commands.isEmpty, status == .system, settings.activeDevice == address, !Snapshot.isActive else { return }
+        BBLogMessage("systemConnected: running \(commands.count) headset command(s) for \(address)")
+        run(commands, on: address) { [weak self] outcomes in
+            guard attempt < 3, outcomes.values.allSatisfy({ $0 == .notRun }) else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                MainActor.assumeIsolated { self?.runSystemConnected(address, attempt: attempt + 1) }
+            }
+        }
+    }
+
+    // Blue Bloom is being switched off or is quitting: the commands for that moment, then the controller stopped. For the
+    // controller's headphones they go with the controller's own commands for giving the headphones up, as one round with one
+    // time limit (StreamController stopAfterCommands); the others get the same limit on their own connections
+    private func leave(_ trigger: HeadsetCommandTrigger, then done: @escaping () -> Void) {
+        let own = controller != nil ? settings.activeDevice : nil
+        var parts = 2
+        let part = {
+            parts -= 1
+            if parts == 0 { done() }
+        }
+        runTrigger(trigger, excluding: own, budget: HeadsetCommandLeaveBudgetSeconds, then: part)
+        stopController(after: own.map { headsetCommands(for: $0).filter { $0.trigger == trigger } } ?? [], then: part)
+    }
+
+    // A moment only the app knows (Blue Bloom switched on or off, quitting, the Mac woke): its commands for the given
+    // headphones, or for every pair that has some. done is called once all have finished, or after
+    // budget seconds when leaving must not wait
+    func runTrigger(_ trigger: HeadsetCommandTrigger, on only: String? = nil, excluding: String? = nil, budget: Double? = nil,
+                    then done: (() -> Void)? = nil) {
+        var finished = false
+        let finish = {
+            guard !finished else { return }
+            finished = true
+            done?()
+        }
+        guard !Snapshot.isActive else { return finish() }
+        var pending = 0
+        for address in only.map({ [$0] }) ?? Array(devices.records.keys) where address != excluding {
+            var commands = headsetCommands(for: address).filter { $0.trigger == trigger }
+            if let controller = activeController, address == settings.activeDevice {
+                commands = controller.healthMonitor.commandsToRunAutomatically(commands, address: address)
+            }
+            guard !commands.isEmpty else { continue }
+            pending += 1
+            BBLogMessage("\(HeadsetCommand.name(of: trigger)): running \(commands.count) headset command(s) for \(address)")
+            run(commands, on: address) { _ in
+                pending -= 1
+                if pending == 0 { finish() }
+            }
+        }
+        guard pending > 0 else { return finish() }
+        if let budget { DispatchQueue.main.asyncAfter(deadline: .now() + budget) { finish() } }
     }
 
     func applyIdleSuspend() {
@@ -784,8 +1606,9 @@ final class AppModel {
     // Codec settings changed: the streaming session reselects with the new options
     func codecSettingsChanged() {
         guard let address = settings.activeDevice else { return }
-        // No session after handing back to macOS: decide again with the new settings whether to take over
-        if status == .system { restartController() } else { controller?.updateOptions(codecOptions(for: address)) }
+        // No session after handing back to macOS: decide again with the new settings whether to take over (during a call
+        // handover, when the headphones are taken back)
+        if status == .system { if callHandover == nil { restartController() } } else { controller?.updateOptions(codecOptions(for: address)) }
     }
 
     func acceptNotice() {
@@ -807,6 +1630,7 @@ final class AppModel {
         guard !Snapshot.isActive, !uninstalling else { return }
         uninstalling = true
         BBLogMessage("Starting uninstall")
+        abandonCallHandover(reason: "uninstalling")
         awdlClient.releaseSync()
         awdlSuppressed = false
         stopController { [weak self] in
@@ -840,6 +1664,7 @@ final class AppModel {
         guard !Snapshot.isActive else { return }
         installingDriver = true
         driverError = nil
+        abandonCallHandover(reason: "installing the audio device")
         stopController { [weak self] in
             guard let self else { return }
             if let error = DriverManager.install() {
@@ -850,6 +1675,21 @@ final class AppModel {
             }
             self.waitForVirtualDevice(attempts: 20)
         }
+    }
+
+    // Turns the "Headphone buttons as media keys" setting on or off; turning it on asks for the Accessibility permission if missing
+    func setButtonsAsMediaKeys(_ enabled: Bool) {
+        settings.buttonsAsMediaKeys = enabled
+        if enabled { MediaKeys.requestAccess(stillWanted: { [weak self] in self?.settings.buttonsAsMediaKeys == true }) }
+    }
+
+    // Turns "Inherit the link priority from macOS" on or off; a change reconnects the headphones if Blue Bloom has them, so it is
+    // tried on a new link (StreamController.inheritACLPriority)
+    func setInheritACLPriority(_ enabled: Bool) {
+        guard settings.inheritACLPriority != enabled else { return }
+        settings.inheritACLPriority = enabled
+        BBLogMessage("Inherit ACL priority turned \(enabled ? "on" : "off")")
+        controller?.inheritACLPriority = enabled
     }
 
     // Enables or disables automatic AWDL suppression while streaming; installs the privileged helper on demand when first enabled
@@ -986,6 +1826,10 @@ final class AppModel {
         refreshSystemState()
         if virtualDeviceReady || attempts <= 0 {
             installingDriver = false
+            // The install restarted coreaudiod, and with it went the watcher's listeners. It starts from "unused" and reports a
+            // microphone in use again; a call that ended meanwhile must not keep the next one from being handed over
+            keepDuringThisCall = false
+            microphoneWatcher.restart()
             startController()
             return
         }
@@ -1090,22 +1934,49 @@ final class AppModel {
 
     // Before quitting, close the stream and hand back the headphones and sound output
     func prepareForQuit(_ done: @escaping () -> Void) {
+        quitting = true
+        microphoneWatcher.stop()
+        abandonCallHandover(reason: "quitting")
         awdlClient.releaseSync()
         awdlSuppressed = false
         batteryPublisher.remove()
+        // The `log stream` child would otherwise outlive the app (seen: one left running for hours after a quit)
+        rateMonitor?.stop()
         // Pause before closing the stream, so the song stops where it was heard in the headphones
         pausePlayback {
-            self.stopController {
-                self.restoreOutput(evenIfChosenByUser: true) {
-                    // The driver withdraws the device at once (unless the command-line tool is running too)
-                    VirtualDeviceKeepAlive.stop()
-                    done()
+            self.leave(.appQuitting) {
+                // No RFCOMM channel left open on any headphones when the process goes
+                HeadsetCommandSender.closeAllConnections {
+                    MainActor.assumeIsolated {
+                        self.restoreOutput(evenIfChosenByUser: true) {
+                            // The driver withdraws the device at once (unless the command-line tool is running too)
+                            VirtualDeviceKeepAlive.stop()
+                            done()
+                        }
+                    }
                 }
             }
         }
     }
 
     // UI state in snapshot mode
+    // How commands went, for the marks on plugin rows and menu buttons
+    func loadPreview(commandOutcomes: [String: [String: HeadsetCommandOutcome]], buttonOutcomes: [String: HeadsetCommandOutcome]) {
+        self.commandOutcomes = commandOutcomes
+        self.buttonOutcomes = buttonOutcomes
+    }
+
+    // Controls, failures of automatic commands and the log of the current headphones
+    func loadPreview(controlStates: [String: HeadsetControlState], linkUp: Bool, healthEvents: [HeadsetHealthEvent] = [],
+                     controlReadFailure: HeadsetControlError? = nil, log: [PluginLogEntry] = []) {
+        self.controlStates = controlStates
+        controlLinkUp = linkUp
+        self.controlReadFailure = controlReadFailure
+        self.healthEvents = healthEvents
+        surfacedHealthKeys = Set(healthEvents.map(\.key))
+        executionLog = Dictionary(grouping: log, by: \.address)
+    }
+
     func loadPreview(status: LinkStatus, configuration: CodecConfiguration?, battery: Int, history: [Double], driver: DriverState,
                      fallback: (CodecID, CodecFallbackReason)? = nil, output: String = "Blue Bloom",
                      remoteControlBlocked: Bool = false, wifiOn24GHz: Bool = false, coexistence: Bool = false) {
@@ -1133,6 +2004,325 @@ final class AppModel {
         fallbackReason = fallback?.1 ?? .none
         sourceRate = 96_000
         sourceBitDepth = 24
+    }
+
+
+    // MARK: Plugin controls, failures of automatic commands, log
+
+    // The controller's channel and health monitor report here. The channel's own report handler (the health monitor's) stays:
+    // this one is called after it
+    private func attachControls(of controller: StreamController, address: String) {
+        restoredControlKeys = []
+        let channel = controller.controlChannel
+        channel.stateHandler = { [weak self] key, state in
+            MainActor.assumeIsolated { self?.controlStateChanged(key, state: state, address: address) }
+        }
+        channel.readFailureHandler = { [weak self] failure in
+            MainActor.assumeIsolated {
+                guard let self, address == self.settings.activeDevice else { return }
+                self.controlReadFailure = failure
+            }
+        }
+        let engineHandler = channel.reportHandler
+        channel.reportHandler = { [weak self] command, report in
+            engineHandler?(command, report)
+            MainActor.assumeIsolated {
+                self?.log(report, of: command, address: address, source: command.trigger == .button ? .control : .automatic(command.trigger),
+                          duration: nil, date: Date())
+            }
+        }
+        controller.healthMonitor.surfaceHandler = { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.surfacedHealthKeys.insert(event.key)
+                self?.refreshHealth()
+            }
+        }
+        controller.healthMonitor.changeHandler = { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshHealth() }
+        }
+        controller.commandReportHandler = { [weak self] identifier, report in
+            MainActor.assumeIsolated { self?.sessionCommandReported(identifier, report: report, address: address) }
+        }
+        restoreControlValues(on: channel, address: address)
+        controlStates = channel.states
+        controlReadFailure = channel.readFailure
+        refreshHealth()
+    }
+
+    private func detachControls() {
+        controlStates = [:]
+        controlLinkUp = false
+        controlReadFailure = nil
+        healthEvents = []
+        surfacedHealthKeys = []
+        retryingHealthKeys = []
+        runningActions = []
+        actionResults.removeAll()
+        requestedValues.removeAll()
+        restoredControlKeys = []
+    }
+
+    private func refreshControlLink() {
+        let up = activeController?.controlChannel.linkUp ?? false
+        if up != controlLinkUp { controlLinkUp = up }
+        if !up, controlReadFailure != nil { controlReadFailure = nil }
+    }
+
+    // Values kept from an earlier connection, for controls whose plugin says they outlive it: assumed, never confirmed
+    private func restoreControlValues(on channel: HeadsetControlChannel, address: String) {
+        let stored = devices.record(address).controlValues
+        for control in channel.controls where control.hasState && !restoredControlKeys.contains(control.key) {
+            restoredControlKeys.insert(control.key)
+            guard Self.remembersValue(control), let value = stored[control.key] else { continue }
+            channel.restoreValue(value.object, forControl: control.key)
+        }
+    }
+
+    // remember: device (the headphones keep it) or onConnect: restore (Blue Bloom sends it again)
+    static func remembersValue(_ control: HeadsetControl) -> Bool {
+        control.remember == .device || control.onConnect == .restore
+    }
+
+    private func controlStateChanged(_ key: String, state: HeadsetControlState, address: String) {
+        guard address == settings.activeDevice else { return }
+        controlStates[key] = state
+        refreshControlLink()
+        guard let control = controller?.controlChannel.control(forKey: key), Self.remembersValue(control),
+              state.known != .unknown, state.pending == .none, let value = state.value else { return }
+        devices.setControlValue(StoredControlValue(value), key: key, for: address)
+    }
+
+    private func sessionCommandReported(_ identifier: String, report: HeadsetCommandReport, address: String) {
+        guard let command = headsetCommands(for: address).first(where: { $0.identifier == identifier }) else { return }
+        log(report, of: command, address: address, source: .automatic(command.trigger), duration: nil, date: Date())
+    }
+
+    private func log(_ report: HeadsetCommandReport, of command: HeadsetCommand, address: String, source: PluginLogEntry.Source,
+                     duration: Double?, date: Date) {
+        let entry = PluginLogEntry(date: date, address: address, command: command, source: source, duration: duration, report: report)
+        var entries = executionLog[entry.address, default: []]
+        entries.append(entry)
+        if entries.count > Self.executionLogCapacity { entries.removeFirst(entries.count - Self.executionLogCapacity) }
+        executionLog[entry.address] = entries
+    }
+
+    // Every pair of headphones together, oldest first
+    var allLogEntries: [PluginLogEntry] {
+        executionLog.values.flatMap { $0 }.sorted { $0.date < $1.date }
+    }
+
+    func logEntries(plugin: String) -> [PluginLogEntry] {
+        allLogEntries.filter { $0.pluginIdentifier == plugin }
+    }
+
+    // MARK: Controls in the menu
+
+    // The controls of the current headphones, in the order of the plugin list
+    var activeControls: [HeadsetControl] {
+        guard let address = settings.activeDevice else { return [] }
+        return headsetControls(for: address)
+    }
+
+    func controlState(_ key: String) -> HeadsetControlState {
+        controlStates[key] ?? HeadsetControlState.unknown()
+    }
+
+    // The controls can be used: the link to the headphones is up, through Blue Bloom's session or macOS's connection
+    var controlsAvailable: Bool { controlLinkUp }
+
+    func setControlValue(_ value: Any, for control: HeadsetControl) {
+        requestedValues[control.key] = value
+        if Snapshot.isActive {
+            guard let normalized = control.normalizedValue(value) else { return }
+            let known: HeadsetControlKnown = control.sync == .writeOnly ? .assumed : .confirmed
+            controlStates[control.key] = HeadsetControlState.unknown()
+                .withKnown(known, value: normalized, basis: known == .assumed ? .sentNoAck : .ack, at: 0)
+            return
+        }
+        // Only the current headphones' controller: one still stopping for the headphones before must not get it
+        guard let controller = activeController else { return }
+        if !controller.controlChannel.setValue(value, forControl: control.key) {
+            BBLogMessage("Headset control \(control.key): \(value) is not a value it takes")
+        }
+    }
+
+    // Retry next to a failed control: the value last asked for again, or a read when there was none
+    func retryControl(_ control: HeadsetControl) {
+        clearControlError(control.key)
+        if let value = requestedValues[control.key], control.write != nil {
+            setControlValue(value, for: control)
+        } else if control.canQuery, !Snapshot.isActive {
+            activeController?.controlChannel.queryControl(control.key)
+        }
+    }
+
+    func clearControlError(_ key: String) {
+        if actionResults[key]?.outcome == .failed || actionResults[key]?.outcome == .notRun { actionResults[key] = nil }
+        if Snapshot.isActive {
+            if let state = controlStates[key], state.error != nil { controlStates[key] = state.withError(nil) }
+            return
+        }
+        activeController?.controlChannel.clearError(forControl: key)
+    }
+
+    // The menu closed: the errors shown next to controls were seen
+    func clearControlErrors() {
+        for (key, state) in controlStates where state.error != nil { clearControlError(key) }
+        for (key, result) in actionResults where result.outcome == .failed || result.outcome == .notRun { actionResults[key] = nil }
+    }
+
+    func retryControlReadFailure() {
+        if Snapshot.isActive {
+            controlReadFailure = nil
+            return
+        }
+        activeController?.controlChannel.refreshAllQueryableControls()
+    }
+
+    func dismissControlReadFailure() {
+        controlReadFailure = nil
+        if Snapshot.isActive { return }
+        activeController?.controlChannel.clearReadFailure()
+    }
+
+    func runAction(_ control: HeadsetControl) {
+        let key = control.key
+        guard !runningActions.contains(key) else { return }
+        if Snapshot.isActive {
+            actionResults[key] = ActionResult(outcome: .sent, failure: .none, date: Date())
+            return
+        }
+        // Only the current headphones' controller (see setControlValue)
+        guard let controller = activeController else {
+            actionFinished(key, report: HeadsetCommandReport(outcome: .notRun, failure: .notConnected, detail: "no controller for these headphones",
+                                                             sent: nil, reply: nil, attempts: 0))
+            return
+        }
+        runningActions.insert(key)
+        actionResults[key] = nil
+        let started = controller.controlChannel.runAction(key) { [weak self, weak controller] report in
+            MainActor.assumeIsolated {
+                // The headphones before, stopping after a switch (their link lost: notRun), say nothing of the current ones
+                guard let self, let controller, self.activeController === controller else { return }
+                self.actionFinished(key, report: report)
+            }
+        }
+        if !started {
+            actionFinished(key, report: HeadsetCommandReport(outcome: .notRun, failure: .pluginInvalid, detail: "the control is not an action",
+                                                             sent: nil, reply: nil, attempts: 0))
+        }
+    }
+
+    private func actionFinished(_ key: String, report: HeadsetCommandReport) {
+        runningActions.remove(key)
+        let result = ActionResult(outcome: report.outcome, failure: report.failure, date: Date())
+        actionResults[key] = result
+        // A mark that it went (sent or confirmed) shows for a moment; a failure stays until it is seen
+        guard report.outcome == .OK || report.outcome == .sent else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            MainActor.assumeIsolated {
+                if self?.actionResults[key] == result { self?.actionResults[key] = nil }
+            }
+        }
+    }
+
+    // MARK: Failures of automatic commands
+
+    private func refreshHealth() {
+        guard let controller = activeController, let address = settings.activeDevice else {
+            if !healthEvents.isEmpty { healthEvents = [] }
+            return
+        }
+        healthEvents = controller.healthMonitor.events(forAddress: address)
+        surfacedHealthKeys.formIntersection(healthEvents.map(\.key))
+    }
+
+    // Critical failures the monitor surfaced and the user has not dismissed: the banner in the menu and the dot on its icon
+    var visibleHealthEvents: [HeadsetHealthEvent] {
+        healthEvents.filter { $0.importance == .critical && !$0.dismissed && surfacedHealthKeys.contains($0.key) }
+    }
+
+    var hasCriticalAlert: Bool { !visibleHealthEvents.isEmpty }
+
+    // Retry by hand: the command may run automatically again, and runs now; a success clears its event
+    func retryHealthEvent(_ event: HeadsetHealthEvent) {
+        guard !Snapshot.isActive else {
+            healthEvents.removeAll { $0.key == event.key }
+            return
+        }
+        guard let controller = activeController, let address = settings.activeDevice else { return }
+        controller.healthMonitor.allowAgain(event.key)
+        if let command = headsetCommands(for: address).first(where: { $0.identifier == event.target }) {
+            let key = event.key
+            retryingHealthKeys.insert(key)
+            BBLogMessage("Retrying \(command.name) after its failure was shown")
+            run([command], on: address, source: .retry) { [weak self] _ in self?.retryingHealthKeys.remove(key) }
+        } else if let control = headsetControls(for: address).first(where: { $0.key == event.target }) {
+            retryControl(control)
+        } else {
+            controller.healthMonitor.dismissEvent(event.key)
+        }
+    }
+
+    func retryAllHealthEvents() {
+        for event in visibleHealthEvents { retryHealthEvent(event) }
+    }
+
+    func dismissHealthEvent(_ event: HeadsetHealthEvent) {
+        guard !Snapshot.isActive else {
+            healthEvents.removeAll { $0.key == event.key }
+            return
+        }
+        activeController?.healthMonitor.dismissEvent(event.key)
+    }
+
+    func dismissAllHealthEvents() {
+        for event in visibleHealthEvents { dismissHealthEvent(event) }
+    }
+
+    // MARK: Plugins per pair of headphones
+
+    func setPlugin(_ id: String, enabled: Bool, for address: String) {
+        let record = devices.record(address)
+        var ids = Set(record.plugins)
+        if enabled { ids.insert(id) } else { ids.remove(id) }
+        // In the order the plugins are listed, which is the order their commands run in
+        let ordered = plugins.plugins.map(\.identifier).filter(ids.contains) + record.plugins.filter { ids.contains($0) && plugins.plugin($0) == nil }
+        setHeadsetCommands(record.commands, reconnectAfterConnect: record.reconnectAfterConnect, plugins: ordered, for: address)
+    }
+
+    func isAutoCommandEnabled(_ identifier: String, for address: String) -> Bool {
+        !devices.record(address).disabledCommands.contains(identifier)
+    }
+
+    // One automatic command of a plugin on or off for these headphones; takes effect at its next moment
+    func setAutoCommand(_ identifier: String, enabled: Bool, for address: String) {
+        let before = connectingCommands(for: address)
+        devices.setCommand(identifier, enabled: enabled, for: address)
+        BBLogMessage("Headset command \(identifier) \(enabled ? "on" : "off") for \(address)")
+        if address == settings.activeDevice { refreshCommandPlan() }
+        reconsiderIfConnectingChanged(before, for: address)
+    }
+
+    // Test Now in a plugin's details: the command runs once, whatever its moment, on headphones connected to this Mac
+    func testCommand(_ command: HeadsetCommand, on address: String) {
+        guard !testingCommands.contains(command.identifier), !Snapshot.isActive else { return }
+        testingCommands.insert(command.identifier)
+        BBLogMessage("Testing headset command \(command.name) on \(address)")
+        run([command], on: address, source: .test, countsForHealth: false) { [weak self] _ in
+            self?.testingCommands.remove(command.identifier)
+        }
+    }
+
+    // Whether these headphones are connected to this Mac, through Blue Bloom or macOS (commands can reach them)
+    func canReach(_ address: String) -> Bool {
+        if address == settings.activeDevice, isConnected || status == .system { return true }
+        return devices.device(address)?.isConnected == true
+    }
+
+    // The Plugins pane of Settings, from the menu
+    func showPluginSettings() {
+        settingsTab = .plugins
     }
 
     // MARK: Sample rate
@@ -1258,4 +2448,20 @@ final class AppModel {
         }
         if settings.sampleRateMode == .followSource { controller?.desiredSampleRate = rate }
     }
+}
+
+// A call handover in progress (AppModel, calls): what to put back afterwards
+struct CallHandover {
+    // Tells this handover from a later one with the same headphones, for what comes back asynchronously
+    let id = UUID()
+    let address: String
+    // Default devices before the call (UIDs)
+    let previousInputUID: String?
+    let previousOutputUID: String?
+    // The session was told to hand the headphones over and has not ended yet
+    var sessionEnding = false
+    // The default output Blue Bloom chose itself because macOS did not publish the headphones' one
+    var fallbackOutputUID: String?
+    // The player was paused for the call (by Blue Bloom, or by the headphones just before it): play again after it
+    var resumeMusic = false
 }

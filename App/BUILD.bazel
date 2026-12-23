@@ -1,6 +1,7 @@
 load("@rules_apple//apple:macos.bzl", "macos_application")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_swift//swift:swift_library.bzl", "swift_library")
+load("@rules_swift//swift:swift_test.bzl", "swift_test")
 
 # Small Objective-C helpers used by the UI layer: headphone volume sync, reading the format of Apple Music's current track
 objc_library(
@@ -30,7 +31,10 @@ genrule(
     outs = ["DriverRequirement.swift"],
     cmd = """
         dir=$$(mktemp -d)
-        /usr/bin/unzip -q $(location //Driver:BlueBloom) -d $$dir
+        # With --apple_generate_dsym the driver target also outputs its dSYM: take the bundle archive
+        zip=$$(printf '%s\\n' $(locations //Driver:BlueBloom) | /usr/bin/grep '\\.zip$$')
+        test -n "$$zip" || { echo "No .zip among the outputs of //Driver:BlueBloom" >&2; exit 1; }
+        /usr/bin/unzip -q "$$zip" -d $$dir
         requirement=$$(/usr/bin/codesign -d -r- $$dir/BlueBloom.driver 2>&1 | /usr/bin/sed -n 's/^# designated => //p')
         rm -rf $$dir
         test -n "$$requirement" || { echo "Cannot read the designated requirement of the driver signature" >&2; exit 1; }
@@ -44,7 +48,10 @@ genrule(
     srcs = ["//Helper:BlueBloomAWDLHelper"],
     outs = ["AwdlHelperRequirement.swift"],
     cmd = """
-        requirement=$$(/usr/bin/codesign -d -r- $(location //Helper:BlueBloomAWDLHelper) 2>&1 | /usr/bin/sed -n 's/^# designated => //p')
+        # With --apple_generate_dsym the helper target also outputs its dSYM: take the binary itself
+        helper=$$(printf '%s\\n' $(locations //Helper:BlueBloomAWDLHelper) | /usr/bin/grep -v '\\.dSYM/')
+        test -n "$$helper" || { echo "No binary among the outputs of //Helper:BlueBloomAWDLHelper" >&2; exit 1; }
+        requirement=$$(/usr/bin/codesign -d -r- "$$helper" 2>&1 | /usr/bin/sed -n 's/^# designated => //p')
         test -n "$$requirement" || { echo "Cannot read the designated requirement of the AWDL helper signature" >&2; exit 1; }
         printf '// Generated file (awdl_helper_requirement in App/BUILD.bazel), do not edit by hand\\nlet awdlHelperDesignatedRequirement = #"%s"#\\n' "$$requirement" > $@
     """,
@@ -65,6 +72,8 @@ genrule(
         "//third_party/aptx-adaptive:LICENSE",
         "//third_party/aptx-adaptive:LEGAL.md",
         "//third_party/aptx-adaptive:VERSION",
+        "//third_party/liblhdcv5:LICENSE.kissfft",
+        "//third_party/liblhdcv5:VERSION",
     ],
     outs = ["ThirdPartyNotices.txt"],
     cmd = " ".join([
@@ -73,6 +82,7 @@ genrule(
         "$(location //third_party/sbc:NOTICE) $(location //third_party/sbc:VERSION)",
         "$(location //third_party/libfreeaptx:COPYING) $(location //third_party/libfreeaptx:VERSION)",
         "$(location //third_party/aptx-adaptive:LICENSE) $(location //third_party/aptx-adaptive:LEGAL.md) $(location //third_party/aptx-adaptive:VERSION)",
+        "$(location //third_party/liblhdcv5:LICENSE.kissfft) $(location //third_party/liblhdcv5:VERSION)",
     ]),
     tools = ["//tools/licenses:make-notices.sh"],
 )
@@ -91,6 +101,22 @@ swift_library(
         ":Support",
         "//Engine",
     ],
+)
+
+# Call handover pieces that need no headphones: the microphone watcher (also on the real Core Audio, without opening a device)
+# and the default devices around a call. Compiles those two files directly: AppLib is optimized without testing enabled.
+# bazel test //App:calls_test
+swift_test(
+    name = "calls_test",
+    size = "small",
+    srcs = [
+        "Sources/Services/AudioOutput.swift",
+        "Sources/Services/MicrophoneWatcher.swift",
+        "Tests/CallsTest.swift",
+    ],
+    copts = ["-swift-version", "5"],
+    discover_tests = False,
+    deps = ["//Engine"],
 )
 
 # BBSourceCommit (the commit the build came from) and BBBuildKind (release or local) in Info.plist (tools/workspace-status.sh). stamp = 1 reads
@@ -128,4 +154,18 @@ macos_application(
         ":AppLib",
         "//:optional_codecs",
     ],
+)
+
+# Standalone lossless round-trip test for Plugin Studio's Format 3 PluginDraft model
+swift_test(
+    name = "plugin_draft_test",
+    size = "small",
+    srcs = [
+        "Sources/Studio/Model/JSONValue.swift",
+        "Sources/Studio/Model/PluginDraft.swift",
+        "Sources/Studio/Model/PluginDraftCodec.swift",
+        "Tests/PluginDraftTests.swift",
+    ],
+    copts = ["-swift-version", "5"],
+    deps = ["//Engine"],
 )

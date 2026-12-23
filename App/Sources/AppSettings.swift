@@ -19,11 +19,14 @@ enum SettingsKey {
     static let autoSwitchOutput = "AutoSwitchOutput"
     static let volumeSync = "VolumeSync"
     static let idleSuspendSeconds = "IdleSuspendSeconds"
+    static let buttonsAsMediaKeys = "ButtonsAsMediaKeys"
+    static let handOverForCalls = "HandOverForCalls"
     static let menuBarStyle = "MenuBarStyle"
     static let language = "Language"
     static let acceptedNotice = "AcceptedNotice"
     static let untestedSystemAllowed = "UntestedSystemAllowed"
     static let pauseAWDLWhileStreaming = "PauseAWDLWhileStreaming"
+    static let inheritACLPriority = "InheritACLPriority"
     static let checkForUpdatesAutomatically = "CheckForUpdatesAutomatically"
     static let skippedUpdateVersion = "SkippedUpdateVersion"
     static let lastUpdateCheck = "LastUpdateCheck"
@@ -84,6 +87,12 @@ final class AppSettings {
     var volumeSync: Bool { didSet { defaults.set(volumeSync, forKey: SettingsKey.volumeSync) } }
     // Seconds of silence before the Bluetooth stream pauses (the idle SUSPEND), 0 for never
     var idleSuspendSeconds: Double { didSet { defaults.set(idleSuspendSeconds, forKey: SettingsKey.idleSuspendSeconds) } }
+    // Headphone play/pause, next and previous become the keyboard's media keys (needs Accessibility) instead of MediaRemote
+    // commands. Off by default, as asked in the review of PR #13 (2026-12-10): a posted key wakes a sleeping display, counts as
+    // user input (BraceOnUserReturn) and needs the Accessibility permission
+    var buttonsAsMediaKeys: Bool { didSet { defaults.set(buttonsAsMediaKeys, forKey: SettingsKey.buttonsAsMediaKeys) } }
+    // Calls (2026-12-10): hand the headphones to macOS while a program uses a microphone, take them back afterwards
+    var handOverForCalls: Bool { didSet { defaults.set(handOverForCalls, forKey: SettingsKey.handOverForCalls) } }
     var menuBarStyle: MenuBarStyle { didSet { defaults.set(menuBarStyle.rawValue, forKey: SettingsKey.menuBarStyle) } }
     // Version of the first-run notice the user has seen and accepted (WelcomeView.noticeVersion); headphones are not taken over until the latest one is accepted
     var acceptedNotice: Int { didSet { defaults.set(acceptedNotice, forKey: SettingsKey.acceptedNotice) } }
@@ -91,6 +100,10 @@ final class AppSettings {
     var untestedSystemAllowed: Int { didSet { defaults.set(untestedSystemAllowed, forKey: SettingsKey.untestedSystemAllowed) } }
     // Temporarily keep awdl0 down while streaming via the optional privileged helper to prevent 2.4 GHz AWDL discovery stalls
     var pauseAWDLWhileStreaming: Bool { didSet { defaults.set(pauseAWDLWhileStreaming, forKey: SettingsKey.pauseAWDLWhileStreaming) } }
+    // Play a moment of silence through macOS before taking the headphones over, so their link keeps the high priority macOS gave
+    // it (A2DPSource.inheritACLPriority, GitHub issue #18). On by default. A new key, not the experiment's BBExpInheritACLPriority:
+    // testers who turned that experiment off again have it stored as false, and it now only counts as a retired experiment key
+    var inheritACLPriority: Bool { didSet { defaults.set(inheritACLPriority, forKey: SettingsKey.inheritACLPriority) } }
     // Automatically check GitHub Releases once every 24 hours
     var checkForUpdatesAutomatically: Bool { didSet { defaults.set(checkForUpdatesAutomatically, forKey: SettingsKey.checkForUpdatesAutomatically) } }
     // Version string (e.g. "1.2.0") the user chose to skip in the menu bar update banner
@@ -122,6 +135,7 @@ final class AppSettings {
             SettingsKey.idleSuspendSeconds: A2DPDefaultIdleSuspendSeconds,
             SettingsKey.menuBarStyle: MenuBarStyle.icon.rawValue,
             SettingsKey.checkForUpdatesAutomatically: true,
+            SettingsKey.inheritACLPriority: true,
         ])
         enabled = defaults.bool(forKey: SettingsKey.enabled)
         activeDevice = defaults.string(forKey: SettingsKey.activeDevice)
@@ -148,10 +162,13 @@ final class AppSettings {
         autoSwitchOutput = defaults.bool(forKey: SettingsKey.autoSwitchOutput)
         volumeSync = defaults.bool(forKey: SettingsKey.volumeSync)
         idleSuspendSeconds = defaults.double(forKey: SettingsKey.idleSuspendSeconds)
+        buttonsAsMediaKeys = defaults.bool(forKey: SettingsKey.buttonsAsMediaKeys)
+        handOverForCalls = defaults.bool(forKey: SettingsKey.handOverForCalls)
         menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: SettingsKey.menuBarStyle) ?? "") ?? .icon
         acceptedNotice = defaults.integer(forKey: SettingsKey.acceptedNotice)
         untestedSystemAllowed = defaults.integer(forKey: SettingsKey.untestedSystemAllowed)
         pauseAWDLWhileStreaming = defaults.bool(forKey: SettingsKey.pauseAWDLWhileStreaming)
+        inheritACLPriority = defaults.bool(forKey: SettingsKey.inheritACLPriority)
         checkForUpdatesAutomatically = defaults.bool(forKey: SettingsKey.checkForUpdatesAutomatically)
         skippedUpdateVersion = defaults.string(forKey: SettingsKey.skippedUpdateVersion) ?? ""
         lastUpdateCheck = defaults.double(forKey: SettingsKey.lastUpdateCheck)
