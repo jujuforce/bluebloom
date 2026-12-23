@@ -38,6 +38,8 @@ The Bathys MG examined here reported **2.0.6** through Focal's firmware informat
 
 The public distribution server also supplied version 2.0.6 packages for both assistant variants. The separate software version fields in the application configuration changed from `0,2,0,5` to `0,2,0,6`. The controller patch contains a value of `0x3926` matching the observed LMP subversion in both releases. This further connects the packages to this controller family, but cannot distinguish releases or identify the exact chip.
 
+A second read over the Bluetooth Serial Port service confirmed 2.0.6. The [GAIA application version query](https://github.com/qiu-yongheng/GAIAControl/blob/master/gaialibrary/src/main/java/com/qualcomm/libraries/gaia/GAIA.java#L530-L539) returned 16 bytes on this pair. All eight words matched the device and software fields of the full and partial update packages after accounting for byte order. The assistant variant comes from a separate query. The module ID query succeeded but returned eight zero bytes, leaving the chip model unknown.
+
 An archived update package omits device-specific state. Having the file does not establish a supported recovery method. [Focal's Bathys MG FAQ](https://www.focal.com/products/bathys-mg) directs owners to the Focal & Naim app for updates.
 
 ### Is 96 kHz just disabled?
