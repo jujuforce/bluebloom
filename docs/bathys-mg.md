@@ -23,17 +23,30 @@ D7 00 00 00 AD 00 19 0A 37 6A 00 AF 64 4B 00 00 AA 00 00 00
 | 6 | `19` | 48 kHz flag set. Both 96 kHz flags (`20`, `80`) absent. |
 | 15 | `00` | R1. The R2 marker would be `01`. |
 
-The fork requires both R2 and a 96 kHz flag to offer 96 kHz. Changing bitrate or selecting aptX Adaptive explicitly cannot add a missing rate. This observation establishes the current advertised capability of one pair. It leaves the silicon's maximum rate open.
+The [offline negotiation test](../tools/codectest/aptx_adaptive_stream.m) varies the revision and rate fields in memory with aptX Adaptive explicitly selected. All eight cases allow 48 kHz. The following results cover both rate enumeration and creation of a 96 kHz configuration in Blue Bloom.
+
+| Revision | Original rate byte `0x19` | With either or both 96 kHz flags (`0x39`, `0x99`, `0xB9`) |
+| --- | --- | --- |
+| R1 | 48 kHz only | 48 kHz only |
+| R2 | 48 kHz only | 48 and 96 kHz |
+
+Only the first case came from the headphones. These checks establish what Blue Bloom offers. They cannot establish what the headset would decode or how its firmware would construct an R2 reply.
 
 ## Firmware
 
 [Focal's Bathys MG FAQ](https://www.focal.com/products/bathys-mg) directs owners to the Focal & Naim app for updates. The app's [public MG release manifest](https://s3.eu-central-1.amazonaws.com/com.naimaudio.firmware/Headphones/index_Release-BathysMg.xml) listed **2.0.5** dated **14 February 2025** when checked. It names full and partial packages for each of the Amazon and Google voice assistants. Use the app to check what applies to a particular headset.
 
-All four 2.0.5 packages carry the target label `QCC512Xx` in the `APPUHDR5` header. The label alone cannot establish the exact chip. [Qualcomm's QCC5100 brief, page 2](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/87-CF482-1.pdf#page=2) lists Bluetooth 5.1 for QCC512x and limits its 96 kHz aptX Adaptive claim to other variants. The observed MG controller reports Bluetooth 5.2.
+### Is 96 kHz just disabled?
 
-Each package contains two aptX Adaptive capability templates in part 9. Both use a zero extension byte. Their rate bytes (`0x18` and `0x19`) each have the 48 kHz flag and neither 96 kHz flag. Both full packages also name the aptX Adaptive decoder and demultiplexer. The templates have zeroed latency data where the actual reply has populated fields. The live capability and the negotiated stream remain the best evidence of what the headphones support.
+**The release selects R1. There is no confirmed Bluetooth 96 kHz switch.** The configuration schema in part 7 of both full images offers “Advertise R1” and “Advertise R2”. Reading the corresponding defaults in part 9 gives R1 with AAC, aptX and aptX Adaptive enabled alongside mandatory SBC. This matches the live endpoints. The inferred layout fits all 58 absolute configuration blocks for Amazon and 57 for Google. Each partial image carries the same part 9 as its full counterpart.
 
-After any official update, compare a fresh capability report with the payload above and check the actual configured rate.
+The three explicit 96 kHz choices in the schema concern wired audio. Only the S/PDIF input ceiling defaults to 96 kHz. The two full images have identical aptX Adaptive decoder and demultiplexer binaries. The schema also lists aptX HD among the optional codecs, but the packaged defaults and live endpoints omit it.
+
+In part 9 the standalone Adaptive capability uses rate byte `0x19`, matching the live reply. A second occurrence with `0x18` is nested inside vendor `0x000A`, codec `0x0107`. Neither includes a 96 kHz flag or the R2 marker. The live latency values differ from the zeroed templates, so firmware fills in some fields at runtime.
+
+All four packages target `QCC512Xx`. Both full images name the development board `QCC5126-AB_DEV-BRD-R2-AA`. The board revision does not identify the codec revision. [Qualcomm's QCC5100 brief, page 2, notes 1 and 6](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/87-CF482-1.pdf#page=2) limits its 96 kHz aptX Adaptive claim to QCC514x, QCC5151 and QCC5171. It lists QCC512x at Bluetooth 5.1, while this controller reports 5.2. The exact chip and the maximum decoder rate remain unconfirmed.
+
+Treat 48 kHz as the supported Bluetooth rate for this pair. After any official update, compare a fresh capability report with the payload above and check the actual configured rate.
 
 ## Optional controls
 

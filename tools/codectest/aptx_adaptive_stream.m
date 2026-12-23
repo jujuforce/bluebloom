@@ -322,6 +322,30 @@ static void TestR1Configuration(void) {
     Check([codec sampleRatesInCapability:R1Caps(0x01, low)].count == 0, @"no rates without stereo or joint stereo");
 }
 
+// Only exercise the source's admission checks. The captured Bathys MG capability is the first
+// case. Other cases vary one or both fields in memory and never reach a Bluetooth transport.
+static void TestAdaptiveRateAndRevision(void) {
+    printf("Bathys MG rate and revision combinations\n");
+    A2DPCodec *codec = Codec();
+    CodecOptions *options = Options(kAdaptive, YES, nil);
+    for (uint8_t revision = 0; revision <= 1; revision++) {
+        for (NSNumber *extra in @[@0, @0x20, @0x80, @0xA0]) {
+            NSMutableData *caps = [Px7Caps() mutableCopy];
+            uint8_t *vendor = (uint8_t *)caps.mutableBytes + 2;
+            vendor[6] |= extra.unsignedCharValue;
+            vendor[15] = revision;
+            BOOL expected = revision == 1 && extra.unsignedCharValue != 0;
+            NSArray *expectedRates = expected ? @[@48000, @96000] : @[@48000];
+            NSArray *rates = [codec sampleRatesInCapability:caps];
+            BOOL config96 = [codec configurationForCapability:caps sampleRate:96000 options:options] != nil;
+            BOOL config48 = [codec configurationForCapability:caps sampleRate:48000 options:options] != nil;
+            Check([rates isEqualToArray:expectedRates] && config96 == expected && config48,
+                  @"Bathys MG fixture, R%u, rate byte 0x%02X: source offers 96 kHz = %@",
+                  revision + 1, vendor[6], config96 ? @"yes" : @"no");
+        }
+    }
+}
+
 static void TestR2Configuration(void) {
     printf("R2 configuration\n");
     A2DPCodec *codec = Codec();
@@ -1331,6 +1355,7 @@ int main(void) {
         TestRegistration();
         if (Codec()) {
             TestR1Configuration();
+            TestAdaptiveRateAndRevision();
             TestR2Configuration();
             TestPackets();
             TestStreamWillStart();
